@@ -1,0 +1,9 @@
+[package]
+name = "charybdis-idl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reserved: Anchor / Quasar / Codama IDL to sBPF assembly"
+
+[dependencies]

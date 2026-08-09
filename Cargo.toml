@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/idl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/blueshift-gg/charybdis"
+
+[package]
+name = "charybdis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A .use module layer and standard library for sBPF assembly"
+
+[dependencies]
+
