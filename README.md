@@ -1,9 +1,15 @@
-# charybdis
-
-A `.use` module layer and a standard library for [sBPF assembly](https://github.com/blueshift-gg/sbpf).
+<h1 align="center">
+    <code>charybdis</code>
+</h1>
+<p align="center">
+    <img src="./assets/logo.jpg" alt="Charybdis Logo" width="400">
+</p>
+<p align="center">
+    The standard library for sBPF assembly
+</p>
 
 `charybdis` is the `sbpf` CLI — same subcommands, same flags, forwarded
-verbatim to the `sbpf` you have installed:
+verbatim to [sBPF](https://github.com/blueshift-gg/sbpf) you have installed:
 
 ```
 charybdis init my-program
