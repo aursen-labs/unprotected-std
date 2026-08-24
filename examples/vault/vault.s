@@ -1,7 +1,8 @@
 # The sbpf-asm-vault deposit path, on std. The original is 399 lines of
 # hand-computed offsets; this walks the accounts instead.
 #
-#   charybdis examples/vault/vault.s -o build/vault.s && sbpf build
+# Build it as an sbpf project: put this at src/<name>/<name>.s and run
+# `charybdis build` from the project root.
 #
 # NOTE: no trailing comments on macro invocations — sbpf's macro argument
 # parser does not strip them, and `\tmp` ends up as `r0 # ...`.

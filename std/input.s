@@ -1,4 +1,6 @@
 # std.input — SVM input buffer layout and a runtime account cursor.
+# ABIv0/v1 only: under ABIv2 (SIMD-0177) the walk is replaced by index
+# arithmetic over fixed-stride metadata tables.
 #
 # Offsets here are relative to an *account pointer*, never to the start of the
 # input buffer. A table of absolute `.equ` offsets is only correct while every

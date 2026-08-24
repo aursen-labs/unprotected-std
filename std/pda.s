@@ -1,0 +1,164 @@
+# std.pda — verify PDAs on the stack: build a seed array, derive, compare
+# the derived address against an account's key.
+#
+# Verification recomputes the derivation with sol_sha256 instead of calling
+# sol_create_program_address: a PDA is sha256(seeds.., bump, program_id,
+# "ProgramDerivedAddress"), and the syscall's only addition is the
+# off-curve check — which buys nothing at verification time. A stored bump
+# was proven off-curve when it was found; an attacker-supplied bump derives
+# a non-canonical address under either approach, and the account checks are
+# the fence there. Signing keeps its own curve check inside invoke_signed.
+# Cost: 85 + max(mem_op_base, len/2) per slice — ~150 CU for a typical shape
+# — versus a flat 1500 CU for the syscall.
+#
+# Finding the canonical bump still needs sol_try_find_program_address:
+# canonicity is defined by off-curve-ness, which a hash cannot decide.
+#
+# Syscall ABIs (agave and the sbpf runtime agree):
+#   sol_sha256                    r1 slices {ptr,len} x16 bytes, r2 count,
+#                                 r3 out 32 bytes
+#   sol_try_find_program_address  r1 seeds, r2 count, r3 program_id,
+#                                 r4 out address, r5 out bump;
+#                                 r0 = 0 found, 1 none. 1500 CU per bump
+#                                 tried, searching 255 down to 1.
+#
+# Limits: at most 16 seeds of at most 32 bytes each. Exceeding either does
+# not return an error in r0 — it aborts the VM. Generators and callers must
+# enforce the limits statically.
+#
+# Frame: the .equ block below is the source of truth; std/lib.s shows the
+# whole map. The seed array holds 18 entries — 16 seeds plus the program-id
+# and marker entries std_pda_check appends — and the region is disjoint from
+# std.cpi's, so a built seed array and found bump survive a CPI (the init
+# sequence find bump -> create account -> store bump needs exactly that).
+
+.use std.input
+.use std.assert
+
+.equ STD_PDA_SEEDS,  544
+.equ STD_PDA_STAGE,  1056
+.equ STD_PDA_MARKER, 1080
+.equ STD_PDA_ADDR,   1112
+.equ STD_PDA_BUMP,   1120
+
+# seeds <- seed-array base, stage <- constant-staging base.
+.macro std_pda_begin seeds, stage
+  mov64 \seeds, r10
+  sub64 \seeds, STD_PDA_SEEDS
+  mov64 \stage, r10
+  sub64 \stage, STD_PDA_STAGE
+.endm
+
+# Write 8 constant bytes (little-endian imm64) into staging at \soff.
+# Chain with \soff + 8, ... for constants longer than 8 bytes. Clobbers \t0.
+.macro std_pda_stage8 stage, soff, val, t0
+  lddw \t0, \val
+  stxdw [\stage + \soff + 0], \t0
+.endm
+
+# seeds[\off] <- \len bytes at register \ptr. \off is a byte offset into the
+# seed array: 0, 16, 32, ... \len may be a register or an immediate.
+# Clobbers \t0.
+.macro std_pda_seed seeds, off, ptr, len, t0
+  stxdw [\seeds + \off + 0], \ptr
+  mov64 \t0, \len
+  stxdw [\seeds + \off + 8], \t0
+.endm
+
+# seeds[\off] <- \len staged bytes at staging offset \soff. Clobbers \t0.
+.macro std_pda_seed_staged seeds, off, stage, soff, len, t0
+  mov64 \t0, \stage
+  add64 \t0, \soff
+  stxdw [\seeds + \off + 0], \t0
+  mov64 \t0, \len
+  stxdw [\seeds + \off + 8], \t0
+.endm
+
+# seeds[\off] <- the 32-byte key of account pointer \acct. Clobbers \t0.
+.macro std_pda_seed_key seeds, off, acct, t0
+  mov64 \t0, \acct
+  add64 \t0, ACCT_KEY
+  stxdw [\seeds + \off + 0], \t0
+  stdw [\seeds + \off + 8], 32
+.endm
+
+# seeds[\off] <- 1 bump byte, staged at \soff. \bump is a register (it is
+# runtime data). Clobbers \t0.
+.macro std_pda_seed_bump seeds, off, stage, soff, bump, t0
+  mov64 \t0, \stage
+  add64 \t0, \soff
+  stxb [\t0 + 0], \bump
+  stxdw [\seeds + \off + 0], \t0
+  stdw [\seeds + \off + 8], 1
+.endm
+
+# pid <- pointer to this program's id, from the ix-data pointer \data
+# (first data byte, u64 length at [\data - 8]; the id follows the data).
+# ABIv0/v1 input layout. Clobbers \t0.
+.macro std_pda_program_id pid, data, t0
+  ldxdw \t0, [\data - 8]
+  mov64 \pid, \data
+  add64 \pid, \t0
+.endm
+
+# Exit \err unless the derived address at [r10 - STD_PDA_ADDR] equals
+# \acct's key. \acct must live outside r0-r3. Clobbers r0, r1, r3.
+.macro std_pda_require_derived acct, err
+  mov64 r3, r10
+  sub64 r3, STD_PDA_ADDR
+  std_require_mem_eq32 \acct, ACCT_KEY, r3, \err, r1
+.endm
+
+# \acct.key == PDA(seeds[0..\n], 32 bytes at \prog)? The bump is the last
+# seed. Exit \err on mismatch. Appends {program id, 32} and {marker, 21}
+# after the caller's \n entries and hashes all \n + 2.
+#
+# Registers: \seeds in r1 and \prog in r3 (where std_pda_begin and
+# std_pda_program_id leave them) or anywhere outside r0-r5; \acct outside
+# r0-r5; \n an immediate. Treat r0-r5 as clobbered.
+.macro std_pda_check seeds, n, prog, acct, err
+  mov64 r1, \seeds
+  mov64 r3, \prog
+  mov64 r4, r1
+  add64 r4, \n * 16
+  stxdw [r4 + 0], r3
+  stdw [r4 + 8], 32
+  mov64 r2, r10
+  sub64 r2, STD_PDA_MARKER
+  stxdw [r4 + 16], r2
+  stdw [r4 + 24], 21
+  std_pda_stage8 r2, 0, 0x446d6172676f7250, r5
+  std_pda_stage8 r2, 8, 0x6441646576697265, r5
+  std_pda_stage8 r2, 16, 0x7373657264, r5
+  mov64 r2, \n + 2
+  mov64 r3, r10
+  sub64 r3, STD_PDA_ADDR
+  call sol_sha256
+  std_pda_require_derived \acct, \err
+.endm
+
+# \acct.key == the canonical PDA for seeds[0..\n] (no bump in the array)?
+# Exit \eseed when no bump derives a PDA, \ekey on key mismatch. Up to
+# 255 x 1500 CU — init only; afterwards store the bump and use
+# std_pda_check. On success the bump is readable via std_pda_bump.
+# Registers as for std_pda_check: \seeds in r1 and \prog in r3, or outside
+# r0-r5; \acct outside r0-r5. Treat r0-r5 as clobbered.
+.macro std_pda_find seeds, n, prog, acct, eseed, ekey
+  mov64 r1, \seeds
+  mov64 r2, \n
+  mov64 r3, \prog
+  mov64 r4, r10
+  sub64 r4, STD_PDA_ADDR
+  mov64 r5, r10
+  sub64 r5, STD_PDA_BUMP
+  call sol_try_find_program_address
+  jeq r0, 0, std_pda_find_derived_\@
+  std_fail \eseed
+std_pda_find_derived_\@:
+  std_pda_require_derived \acct, \ekey
+.endm
+
+# dst <- the bump byte std_pda_find left behind.
+.macro std_pda_bump dst
+  ldxb \dst, [r10 - STD_PDA_BUMP]
+.endm

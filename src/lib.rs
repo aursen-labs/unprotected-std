@@ -61,6 +61,8 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.error" => include_str!("../std/error.s"),
         "std.assert" => include_str!("../std/assert.s"),
         "std.cpi" => include_str!("../std/cpi.s"),
+        "std.pda" => include_str!("../std/pda.s"),
+        "std.dispatch" => include_str!("../std/dispatch.s"),
         _ => return None,
     })
 }
@@ -519,10 +521,13 @@ mod tests {
     fn std_library_resolves() {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
-            "std_acct_next",
-            "std_require_signer",
-            "std_sys_transfer",
-            "STD_ERR_INCORRECT_AUTHORITY",
+            ".macro std_acct_next ",
+            ".macro std_require_signer ",
+            ".macro std_sys_transfer ",
+            ".macro std_sys_create_account ",
+            ".macro std_pda_check ",
+            ".macro std_disp_case_wide ",
+            ".equ STD_ERR_INCORRECT_AUTHORITY,",
         ] {
             assert!(out.contains(name), "missing {name}");
         }
@@ -549,11 +554,46 @@ mod tests {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
         for name in [
-            "STD_SYS_TRANSFER_FRAME",
-            "CPI_META_SIZE",
-            "INPUT_NUM_ACCOUNTS",
-            "std_acct_nth",
-            "std_ix_data",
+            ".equ STD_CPI_FRAME,",
+            ".equ CPI_META_SIZE,",
+            ".equ INPUT_NUM_ACCOUNTS,",
+            ".macro std_acct_nth ",
+            ".macro std_ix_data ",
+        ] {
+            assert!(!out.contains(name), "kept unused {name}\n{out}");
+        }
+    }
+
+    /// A named import from std.pda reaches across modules: the compare it
+    /// invokes in std.assert, the exit it invokes there, and the input-layout
+    /// offset it names — and nothing else from those modules.
+    #[test]
+    fn selective_import_reaches_across_modules() {
+        let out = expand(
+            ".use std.pda : std_pda_check\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro std_pda_check ",
+            ".macro std_pda_require_derived ",
+            ".macro std_pda_stage8 ",
+            ".macro std_require_mem_eq32 ",
+            ".macro std_fail ",
+            ".equ STD_PDA_MARKER,",
+            ".equ STD_PDA_ADDR,",
+            ".equ ACCT_KEY,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        for name in [
+            ".macro std_pda_find ",
+            ".macro std_require_signer ",
+            ".macro std_require_mem32 ",
+            ".macro std_acct_next ",
+            ".equ STD_PDA_BUMP,",
+            ".equ STD_PDA_SEEDS,",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
         }

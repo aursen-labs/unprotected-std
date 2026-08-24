@@ -42,8 +42,9 @@ abi = 1
 
 Every key becomes a define — `.equ SBPF_VERSION, 3`, `.equ ABI, 1` — substituted
 into `.if` conditions, since the upstream `.if` evaluator reads number literals
-only. `sbpf_version` is also what `build` passes as `--arch`, unless the command
-line already said. Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
+only (`.if`/`.else`/`.endif` ships in sbpf 0.3.0 and later). `sbpf_version` is
+also what `build` passes as `--arch`, unless the command line already said.
+Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 
 ## `std/`
 
@@ -52,7 +53,9 @@ line already said. Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 | `std.input` | Input-buffer layout + a **runtime account cursor**. A table of `.equ` offsets is only correct while every preceding account has `data_len == 0`; `std_acct_next` is correct always, duplicates included. |
 | `std.error` | The 26 builtin `ProgramError` codes as the runtime decodes r0 at exit — `n << 32`, mirroring [solana-program-error](https://docs.rs/solana-program-error). Custom errors are their own u32, except custom 0, which is `STD_ERR_CUSTOM_ZERO`. |
 | `std.assert` | `std_require_signer` / `_writable` / `_executable` / `_data_len` / `_owner`, exiting with your error code. |
-| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders and `std_sys_transfer`, built from account pointers rather than hand-computed offsets. |
+| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `std_sys_transfer` and `std_sys_create_account` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. |
+| `std.pda` | PDA seed array on the stack; `std_pda_check` verifies against a stored bump by recomputing the hash (~150 CU), `std_pda_find` finds the canonical bump at init (the 1500 CU syscall). See the module header. |
+| `std.dispatch` | Load the discriminator once (1/2/4/8 bytes), then one `std_disp_case` per instruction; the i32 sign-extension trap on jump immediates is encoded once. |
 
 Macros only — nothing is emitted until it is invoked, so an unused `.use` costs
 zero bytes by construction. That guarantee breaks the moment a module gains a
@@ -60,19 +63,18 @@ zero bytes by construction. That guarantee breaks the moment a module gains a
 elimination exists but is disabled by default, rodata has no liveness pass at
 all). Keep std macro-only until that lands.
 
-## Two upstream sbpf bugs this hit
+## One upstream sbpf bug this hit
 
-1. **Macro params substitute by prefix.** With params `tmp, tmp2`, `\tmp2`
-   expands as `\tmp` + `2` → `r32`. No param name may be a prefix of another;
-   hence `t0`/`t1` and `dlen` in `std/cpi.s`.
-2. **Macro arguments keep trailing comments.** `std_acct_next r7, r0  # vault`
-   passes `r0  # vault` as `\tmp`. Put comments on their own line above the
-   invocation.
+**Macro arguments keep trailing comments.** `std_acct_next r7, r0  # vault`
+passes `r0  # vault` as `\tmp`. Put comments on their own line above the
+invocation. A one-liner in `crates/assembler/src/preprocessor/`, present on
+every version including master.
 
-Both are one-liners in `crates/assembler/src/preprocessor/`.
+(An earlier revision also described a macro-param prefix-substitution bug;
+it does not exist in any assembler version — params substitute by exact name.)
 
 ## Not built yet
 
-- `std.pda`, `std.dispatch`, `std.log` — the report's other three modules.
+- `std.log` — the report's third module (`std.pda` and `std.dispatch` shipped).
 - Unused-`.use` warning, `__USE_STD_CPI__` probe symbols, `.use x as y`.
 - `crates/idl` — reserved for Anchor / Quasar / Codama IDL → `.s`.
