@@ -10,10 +10,14 @@
 .use std.input : std_acct_first, std_acct_next
 .use std.error : STD_ERR_MISSING_REQUIRED_SIGNATURES, STD_ERR_INVALID_ARGUMENT
 .use std.assert : std_require_signer, std_require_writable
+.use std.dispatch : DISPATCH
 .use std.cpi : std_sys_transfer
 
 .globl entrypoint
 entrypoint:
+  DISPATCH ix_deposit
+
+ix_deposit:
   # r6 -> owner, r7 -> vault, r8 -> system program
   std_acct_first r6, r1
   mov64 r7, r6
@@ -24,8 +28,8 @@ entrypoint:
   std_require_signer r6, STD_ERR_MISSING_REQUIRED_SIGNATURES
   std_require_writable r7, STD_ERR_INVALID_ARGUMENT
 
-  # lamports: placeholder, real code reads it out of the instruction data
-  ldxdw r9, [r1 + 0]
+  # data[0] is the discriminator; the deposit amount starts at data[1]
+  ldxdw r9, [r2 + 1]
   std_sys_transfer r6, r7, r8, r9
 
   mov64 r0, 0

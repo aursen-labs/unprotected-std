@@ -526,7 +526,7 @@ mod tests {
             ".macro std_sys_transfer ",
             ".macro std_sys_create_account ",
             ".macro std_pda_check ",
-            ".macro std_disp_case_wide ",
+            ".macro DISPATCH ",
             ".equ STD_ERR_INCORRECT_AUTHORITY,",
         ] {
             assert!(out.contains(name), "missing {name}");
@@ -596,6 +596,35 @@ mod tests {
             ".equ STD_PDA_SEEDS,",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
+        }
+    }
+
+    /// Dispatch exposes one variadic operation. Selecting it also pulls in
+    /// the input walk and the standard InvalidInstructionData failure path.
+    #[test]
+    fn dispatch_is_a_single_one_byte_operation() {
+        let source = builtin("std.dispatch").unwrap();
+        assert_eq!(exports(source), BTreeSet::from(["DISPATCH".to_string()]));
+        assert!(source.contains("instructions:vararg"), "{source}");
+        assert!(source.contains("ldxb r0, [r2 + 0]"), "{source}");
+
+        let out = expand(
+            ".use std.dispatch : DISPATCH\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro DISPATCH ",
+            ".macro std_ix_data ",
+            ".macro std_acct_next ",
+            ".macro std_fail ",
+            ".equ STD_ERR_INVALID_INSTRUCTION_DATA,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        for old in ["std_disp_load1", "std_disp_load8", "std_disp_case"] {
+            assert!(!out.contains(old), "kept old dispatch API {old}\n{out}");
         }
     }
 

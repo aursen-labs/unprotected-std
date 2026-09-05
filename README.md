@@ -55,13 +55,25 @@ Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 | `std.assert` | `std_require_signer` / `_writable` / `_executable` / `_data_len` / `_owner`, exiting with your error code. |
 | `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `std_sys_transfer` and `std_sys_create_account` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. |
 | `std.pda` | PDA seed array on the stack; `std_pda_check` verifies against a stored bump by recomputing the hash (~150 CU), `std_pda_find` finds the canonical bump at init (the 1500 CU syscall). See the module header. |
-| `std.dispatch` | Load the discriminator once (1/2/4/8 bytes), then one `std_disp_case` per instruction; the i32 sign-extension trap on jump immediates is encoded once. |
+| `std.dispatch` | Variadic `DISPATCH instruction1, instruction2, ...`; list position is the one-byte discriminator (`0`, `1`, ...), with empty and unknown data rejected. |
 
 Macros only — nothing is emitted until it is invoked, so an unused `.use` costs
 zero bytes by construction. That guarantee breaks the moment a module gains a
 `call` target or `.rodata`: upstream ships both unconditionally (dead-function
 elimination exists but is disabled by default, rodata has no liveness pass at
 all). Keep std macro-only until that lands.
+
+Dispatch is a single variadic macro invocation. It finds instruction data from
+the ABIv0/v1 `r1` input buffer and leaves `r2` pointing at the discriminator
+byte:
+
+```asm
+.use std.dispatch : DISPATCH
+
+.globl entrypoint
+entrypoint:
+  DISPATCH ix_init, ix_update, ix_close
+```
 
 ## One upstream sbpf bug this hit
 

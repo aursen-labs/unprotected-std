@@ -1,6 +1,6 @@
-//! Execution tests for the std layer under Mollusk: the fixture program in
-//! `tests/mollusk/` is assembled with `charybdis build` (so `sbpf` must be on
-//! PATH — the test self-skips otherwise) and then driven through the real
+//! Execution tests for the std layer under Mollusk: the fixture program and
+//! vault example are assembled with `charybdis build` (so `sbpf` must be on
+//! PATH — the tests self-skip otherwise) and then driven through the real
 //! runtime. This is the only place the sha256 PDA recipe, the PDA-signed
 //! CreateAccount, and the dispatch/validation macros are *executed* rather
 //! than assembled.
@@ -20,19 +20,18 @@ const INIT: u8 = 0;
 const CHECK: u8 = 1;
 const VAULT_LAMPORTS: u64 = 10_000_000;
 
-/// Assemble `tests/mollusk` in a scratch copy and return the ELF, or `None`
-/// when `sbpf` is not installed.
-fn build_fixture() -> Option<Vec<u8>> {
+/// Assemble one source file as a `vault` program in a scratch project and
+/// return its ELF, or `None` when `sbpf` is not installed.
+fn build_program(tag: &str, config: &Path, source: &Path) -> Option<Vec<u8>> {
     if Command::new("sbpf").arg("--version").output().is_err() {
         eprintln!("skipped: sbpf not on PATH");
         return None;
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mollusk");
-    let dir = env::temp_dir().join(format!("charybdis-mollusk-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("charybdis-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/vault")).unwrap();
-    fs::copy(src.join("charybdis.toml"), dir.join("charybdis.toml")).unwrap();
-    fs::copy(src.join("src/vault/vault.s"), dir.join("src/vault/vault.s")).unwrap();
+    fs::copy(config, dir.join("charybdis.toml")).unwrap();
+    fs::copy(source, dir.join("src/vault/vault.s")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_charybdis"))
         .arg("build")
         .current_dir(&dir)
@@ -47,6 +46,25 @@ fn build_fixture() -> Option<Vec<u8>> {
     let elf = fs::read(dir.join("deploy/vault.so")).unwrap();
     let _ = fs::remove_dir_all(&dir);
     Some(elf)
+}
+
+fn build_fixture() -> Option<Vec<u8>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("tests/mollusk");
+    build_program(
+        "mollusk",
+        &fixture.join("charybdis.toml"),
+        &fixture.join("src/vault/vault.s"),
+    )
+}
+
+fn build_vault_example() -> Option<Vec<u8>> {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vault");
+    build_program(
+        "vault-example",
+        &example.join("charybdis.toml"),
+        &example.join("vault.s"),
+    )
 }
 
 fn mollusk(elf: &[u8]) -> Mollusk {
@@ -88,6 +106,37 @@ fn instruction(data: Vec<u8>, owner_signs: bool, vault: Pubkey) -> Instruction {
         ],
         data,
     }
+}
+
+#[test]
+fn vault_example_dispatches_deposit() {
+    let Some(elf) = build_vault_example() else {
+        return;
+    };
+    let mollusk = mollusk(&elf);
+    let vault = Pubkey::new_from_array([3u8; 32]);
+    let owner_lamports = 1_000_000;
+    let amount = 123_456u64;
+    let accounts = vec![
+        (OWNER, wallet(owner_lamports)),
+        (vault, wallet(0)),
+        (system_program::ID, system_account()),
+    ];
+    let mut data = vec![0];
+    data.extend_from_slice(&amount.to_le_bytes());
+
+    let result = mollusk.process_instruction(&instruction(data, true, vault), &accounts);
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Success,
+        "deposit: {:?}",
+        result.raw_result
+    );
+    assert_eq!(result.get_account(&vault).unwrap().lamports, amount);
+    assert_eq!(
+        result.get_account(&OWNER).unwrap().lamports,
+        owner_lamports - amount
+    );
 }
 
 #[test]
@@ -190,7 +239,10 @@ fn init_then_check_runs_end_to_end() {
         result.program_result
     );
 
-    // unknown discriminator falls through to the caller's tail
+    // Empty data and unknown one-byte discriminators are owned by DISPATCH.
+    let result = mollusk.process_instruction(&instruction(vec![], true, vault), &accounts);
+    assert!(matches!(result.program_result, ProgramResult::Failure(_)));
+
     let result = mollusk.process_instruction(&instruction(vec![9], true, vault), &accounts);
     assert!(matches!(result.program_result, ProgramResult::Failure(_)));
 }

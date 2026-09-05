@@ -8,22 +8,16 @@
 #   check (disc 1): stored-bump verify via the sha256 recipe, then transfer
 #                   the u64 at data[1..9] lamports from owner to vault
 
-.use std.input : std_acct_first, std_acct_next, std_ix_data, ACCT_DATA
-.use std.error : STD_ERR_INVALID_INSTRUCTION_DATA, STD_ERR_INVALID_SEEDS, STD_ERR_MISSING_REQUIRED_SIGNATURES, STD_ERR_INCORRECT_PROGRAM_ID, STD_ERR_ILLEGAL_OWNER
-.use std.assert : std_fail, std_require_signer, std_require_key, std_require_owner
+.use std.input : std_acct_first, std_acct_next, ACCT_DATA
+.use std.error : STD_ERR_INVALID_SEEDS, STD_ERR_MISSING_REQUIRED_SIGNATURES, STD_ERR_INCORRECT_PROGRAM_ID, STD_ERR_ILLEGAL_OWNER
+.use std.assert : std_require_signer, std_require_key, std_require_owner
 .use std.pda : std_pda_begin, std_pda_stage8, std_pda_seed_staged, std_pda_seed_key, std_pda_seed_bump, std_pda_check, std_pda_find, std_pda_bump, std_pda_program_id
-.use std.dispatch : std_disp_require_len, std_disp_load1, std_disp_case
+.use std.dispatch : DISPATCH
 .use std.cpi : std_sys_transfer, std_sys_create_account
 
 .globl entrypoint
 entrypoint:
-  std_ix_data r2, r1, r3, r4
-  add64 r2, 8
-  std_disp_require_len r2, 1, STD_ERR_INVALID_INSTRUCTION_DATA
-  std_disp_load1 r3, r2
-  std_disp_case r3, 0, ix_init
-  std_disp_case r3, 1, ix_check
-  std_fail STD_ERR_INVALID_INSTRUCTION_DATA
+  DISPATCH ix_init, ix_check
 
 # r6 owner, r7 vault, r8 system program, r9 -> program id
 ix_init:
