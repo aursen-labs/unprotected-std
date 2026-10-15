@@ -4,37 +4,37 @@
 .use std.input
 .use std.error
 
-.macro std_fail err
+.macro STD_FAIL err
   lddw r0, \err
   exit
 .endm
 
-.macro std_require_signer acct, err
+.macro STD_REQUIRE_SIGNER acct, err
   ldxb r0, [\acct + ACCT_IS_SIGNER]
   jeq r0, 1, std_require_signer_ok_\@
-  std_fail \err
+  STD_FAIL \err
 std_require_signer_ok_\@:
 .endm
 
-.macro std_require_writable acct, err
+.macro STD_REQUIRE_WRITABLE acct, err
   ldxb r0, [\acct + ACCT_IS_WRITABLE]
   jeq r0, 1, std_require_writable_ok_\@
-  std_fail \err
+  STD_FAIL \err
 std_require_writable_ok_\@:
 .endm
 
-.macro std_require_executable acct, err
+.macro STD_REQUIRE_EXECUTABLE acct, err
   ldxb r0, [\acct + ACCT_IS_EXECUTABLE]
   jeq r0, 1, std_require_executable_ok_\@
-  std_fail \err
+  STD_FAIL \err
 std_require_executable_ok_\@:
 .endm
 
 # Exactly \len bytes of account data.
-.macro std_require_data_len acct, len, err
+.macro STD_REQUIRE_DATA_LEN acct, len, err
   ldxdw r0, [\acct + ACCT_DATA_LEN]
   jeq r0, \len, std_require_data_len_ok_\@
-  std_fail \err
+  STD_FAIL \err
 std_require_data_len_ok_\@:
 .endm
 
@@ -43,7 +43,7 @@ std_require_data_len_ok_\@:
 # an i32, and pubkey quads use the full 64 bits. \t0 is any register but r0
 # (r0 holds the loaded word; aliasing them makes every compare pass).
 # Clobbers r0 and \t0.
-.macro std_require_mem32 base, disp, k0, k1, k2, k3, err, t0
+.macro STD_REQUIRE_MEM32 base, disp, k0, k1, k2, k3, err, t0
   ldxdw r0, [\base + \disp + 0]
   lddw \t0, \k0
   jne r0, \t0, std_require_mem32_no_\@
@@ -57,25 +57,25 @@ std_require_data_len_ok_\@:
   lddw \t0, \k3
   jeq r0, \t0, std_require_mem32_ok_\@
 std_require_mem32_no_\@:
-  std_fail \err
+  STD_FAIL \err
 std_require_mem32_ok_\@:
 .endm
 
 # \acct's key == the four immediates. Clobbers r0 and \t0.
-.macro std_require_key acct, k0, k1, k2, k3, err, t0
-  std_require_mem32 \acct, ACCT_KEY, \k0, \k1, \k2, \k3, \err, \t0
+.macro STD_REQUIRE_KEY acct, k0, k1, k2, k3, err, t0
+  STD_REQUIRE_MEM32 \acct, ACCT_KEY, \k0, \k1, \k2, \k3, \err, \t0
 .endm
 
 # \acct's owner == the four immediates. Clobbers r0 and \t0.
-.macro std_require_owner_key acct, k0, k1, k2, k3, err, t0
-  std_require_mem32 \acct, ACCT_OWNER, \k0, \k1, \k2, \k3, \err, \t0
+.macro STD_REQUIRE_OWNER_KEY acct, k0, k1, k2, k3, err, t0
+  STD_REQUIRE_MEM32 \acct, ACCT_OWNER, \k0, \k1, \k2, \k3, \err, \t0
 .endm
 
 # The 32 bytes at [\base + \disp] == the 32 bytes at register \expected?
 # Exit \err if not. Four u64 compares beats a sol_memcmp_ syscall here: no CU
 # for the call, no scratch slot for its result. \tmp is any register but r0.
 # Clobbers r0 and \tmp.
-.macro std_require_mem_eq32 base, disp, expected, err, tmp
+.macro STD_REQUIRE_MEM_EQ32 base, disp, expected, err, tmp
   ldxdw r0, [\base + \disp + 0]
   ldxdw \tmp, [\expected + 0]
   jne r0, \tmp, std_require_mem_eq32_no_\@
@@ -89,11 +89,11 @@ std_require_mem32_ok_\@:
   ldxdw \tmp, [\expected + 24]
   jeq r0, \tmp, std_require_mem_eq32_ok_\@
 std_require_mem_eq32_no_\@:
-  std_fail \err
+  STD_FAIL \err
 std_require_mem_eq32_ok_\@:
 .endm
 
 # \acct.owner == the 32 bytes at \expected. Clobbers r0 and \tmp.
-.macro std_require_owner acct, expected, err, tmp
-  std_require_mem_eq32 \acct, ACCT_OWNER, \expected, \err, \tmp
+.macro STD_REQUIRE_OWNER acct, expected, err, tmp
+  STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \expected, \err, \tmp
 .endm

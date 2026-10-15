@@ -226,7 +226,7 @@ fn init_then_check_runs_end_to_end() {
         result.program_result
     );
 
-    // init without the owner's signature: std_require_signer exits
+    // init without the owner's signature: STD_REQUIRE_SIGNER exits
     let accounts = vec![
         (OWNER, wallet(1_000_000_000)),
         (vault, wallet(0)),

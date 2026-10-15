@@ -22,7 +22,7 @@
 .equ CPI_INFO_SIZE, 56
 
 # One AccountMeta at [\dst + \off]. Clobbers \t0.
-.macro std_cpi_meta dst, off, acct, t0
+.macro STD_CPI_META dst, off, acct, t0
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
   stxdw [\dst + \off + 0], \t0
@@ -35,7 +35,7 @@
 # One AccountInfo at [\dst + \off]. rent_epoch sits after the account's data
 # region, so it is read through the cursor rather than a constant. Clobbers
 # \t0 and \t1.
-.macro std_cpi_info dst, off, acct, t0, t1
+.macro STD_CPI_INFO dst, off, acct, t0, t1
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
   stxdw [\dst + \off + 0], \t0
@@ -52,7 +52,7 @@
   stxdw [\dst + \off + 32], \t0
   mov64 \t1, \acct
   # \t1 -> one past this account; rent_epoch is its last 8 bytes
-  std_acct_next \t1, \t0
+  STD_ACCT_NEXT \t1, \t0
   sub64 \t1, 8
   ldxdw \t0, [\t1 + 0]
   stxdw [\dst + \off + 40], \t0
@@ -66,7 +66,7 @@
 
 # One Instruction at [\dst + \off]. \prog is the *account pointer* of the
 # program being invoked. Clobbers \t0.
-.macro std_cpi_ix dst, off, prog, metas, nmetas, data, dlen, t0
+.macro STD_CPI_IX dst, off, prog, metas, nmetas, data, dlen, t0
   mov64 \t0, \prog
   add64 \t0, ACCT_KEY
   stxdw [\dst + \off + 0], \t0
@@ -86,12 +86,12 @@
 # 2^31 (mov64 sign-extends a 32-bit immediate).
 .equ STD_SYS_TRANSFER, 2                # System instruction discriminator
 
-.macro std_sys_transfer from, to, sysprog, lamports
+.macro STD_SYS_TRANSFER from, to, sysprog, lamports
   # metas at r10-32, ix data at r10-48, Instruction at r10-88, infos at r10-200
   mov64 r2, r10
   sub64 r2, 32
-  std_cpi_meta r2, 0,  \from, r3
-  std_cpi_meta r2, 16, \to,   r3
+  STD_CPI_META r2, 0,  \from, r3
+  STD_CPI_META r2, 16, \to,   r3
 
   mov64 r2, r10
   sub64 r2, 48
@@ -106,12 +106,12 @@
   sub64 r4, 32                          # metas
   mov64 r5, r10
   sub64 r5, 48                          # ix data
-  std_cpi_ix r2, 0, \sysprog, r4, 2, r5, 12, r3
+  STD_CPI_IX r2, 0, \sysprog, r4, 2, r5, 12, r3
 
   mov64 r2, r10
   sub64 r2, 200
-  std_cpi_info r2, 0,  \from, r3, r4
-  std_cpi_info r2, 56, \to,   r3, r4
+  STD_CPI_INFO r2, 0,  \from, r3, r4
+  STD_CPI_INFO r2, 56, \to,   r3, r4
 
   mov64 r1, r10
   sub64 r1, 88                          # Instruction
@@ -130,7 +130,7 @@
 # is the seed array that signs for \new as a PDA — any register, consumed
 # first — and \nseeds its entry count, an immediate; \nseeds = 0 means \new
 # signed the transaction itself and \seeds is ignored. Build the array with
-# std.pda: the one std_pda_find derived from, plus the bump seed appended —
+# std.pda: the one STD_PDA_FIND derived from, plus the bump seed appended —
 # the pda frame survives this CPI by design.
 #
 # The new account must sign CreateAccount whichever way it signs, so its
@@ -144,15 +144,15 @@
 .equ STD_SCA_SIGNER, 144
 .equ STD_SCA_INFOS,  256
 
-.macro std_sys_create_account payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
+.macro STD_SYS_CREATE_ACCOUNT payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
   # signer entry {seed array, count} first, while \seeds is still live
   stxdw [r10 - STD_SCA_SIGNER + 0], \seeds
   stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
 
   mov64 r4, r10
   sub64 r4, STD_SCA_METAS
-  std_cpi_meta r4, 0,  \payer, r3
-  std_cpi_meta r4, 16, \new,   r3
+  STD_CPI_META r4, 0,  \payer, r3
+  STD_CPI_META r4, 16, \new,   r3
   stb [r4 + 25], 1
 
   # bincode CreateAccount: u32 0, u64 lamports, u64 space, pubkey owner
@@ -174,12 +174,12 @@
 
   mov64 r1, r10
   sub64 r1, STD_SCA_IX
-  std_cpi_ix r1, 0, \sysprog, r4, 2, r5, 52, r3
+  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 52, r3
 
   mov64 r2, r10
   sub64 r2, STD_SCA_INFOS
-  std_cpi_info r2, 0,  \payer, r3, r4
-  std_cpi_info r2, 56, \new,   r3, r4
+  STD_CPI_INFO r2, 0,  \payer, r3, r4
+  STD_CPI_INFO r2, 56, \new,   r3, r4
 
   mov64 r5, \nseeds
   jne r5, 0, std_sys_create_account_signed_\@

@@ -5,7 +5,7 @@
 //! and recurses. Output is a flat `.s` file the assembler already understands
 //! — no fork of the sbpf parser.
 //!
-//! `.use std.cpi : std_sys_transfer` emits only that definition and whatever it
+//! `.use std.cpi : STD_SYS_TRANSFER` emits only that definition and whatever it
 //! reaches, transitively and across modules. `.use std.cpi` with no list emits
 //! the module whole.
 //!
@@ -63,6 +63,7 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.cpi" => include_str!("../std/cpi.s"),
         "std.pda" => include_str!("../std/pda.s"),
         "std.dispatch" => include_str!("../std/dispatch.s"),
+        "std.str" => include_str!("../std/str.s"),
         _ => return None,
     })
 }
@@ -521,11 +522,11 @@ mod tests {
     fn std_library_resolves() {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
-            ".macro std_acct_next ",
-            ".macro std_require_signer ",
-            ".macro std_sys_transfer ",
-            ".macro std_sys_create_account ",
-            ".macro std_pda_check ",
+            ".macro STD_ACCT_NEXT ",
+            ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_SYS_TRANSFER ",
+            ".macro STD_SYS_CREATE_ACCOUNT ",
+            ".macro STD_PDA_CHECK ",
             ".macro DISPATCH ",
             ".equ STD_ERR_INCORRECT_AUTHORITY,",
         ] {
@@ -538,18 +539,18 @@ mod tests {
     #[test]
     fn selective_import_prunes() {
         let out = expand(
-            ".use std.cpi : std_sys_transfer\n",
+            ".use std.cpi : STD_SYS_TRANSFER\n",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
         .unwrap();
         for name in [
-            "std_sys_transfer",
-            "std_cpi_meta",     // called by std_sys_transfer
+            "STD_SYS_TRANSFER",
+            "STD_CPI_META",     // called by STD_SYS_TRANSFER
             "STD_SYS_TRANSFER", // named by its body
             "ACCT_KEY",         // reached through std.cpi -> std.input
-            "std_acct_next",
-            "MAX_GROWTH", // reached through std_acct_next
+            "STD_ACCT_NEXT",
+            "MAX_GROWTH", // reached through STD_ACCT_NEXT
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
@@ -557,8 +558,8 @@ mod tests {
             ".equ STD_CPI_FRAME,",
             ".equ CPI_META_SIZE,",
             ".equ INPUT_NUM_ACCOUNTS,",
-            ".macro std_acct_nth ",
-            ".macro std_ix_data ",
+            ".macro STD_ACCT_NTH ",
+            ".macro STD_IX_DATA ",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
         }
@@ -570,17 +571,17 @@ mod tests {
     #[test]
     fn selective_import_reaches_across_modules() {
         let out = expand(
-            ".use std.pda : std_pda_check\n",
+            ".use std.pda : STD_PDA_CHECK\n",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
         .unwrap();
         for name in [
-            ".macro std_pda_check ",
-            ".macro std_pda_require_derived ",
-            ".macro std_pda_stage8 ",
-            ".macro std_require_mem_eq32 ",
-            ".macro std_fail ",
+            ".macro STD_PDA_CHECK ",
+            ".macro STD_PDA_REQUIRE_DERIVED ",
+            ".macro STD_PDA_STAGE8 ",
+            ".macro STD_REQUIRE_MEM_EQ32 ",
+            ".macro STD_FAIL ",
             ".equ STD_PDA_MARKER,",
             ".equ STD_PDA_ADDR,",
             ".equ ACCT_KEY,",
@@ -588,10 +589,10 @@ mod tests {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
         for name in [
-            ".macro std_pda_find ",
-            ".macro std_require_signer ",
-            ".macro std_require_mem32 ",
-            ".macro std_acct_next ",
+            ".macro STD_PDA_FIND ",
+            ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_REQUIRE_MEM32 ",
+            ".macro STD_ACCT_NEXT ",
             ".equ STD_PDA_BUMP,",
             ".equ STD_PDA_SEEDS,",
         ] {
@@ -599,14 +600,15 @@ mod tests {
         }
     }
 
-    /// Dispatch exposes one variadic operation. Selecting it also pulls in
-    /// the input walk and the standard InvalidInstructionData failure path.
+    /// Dispatch exposes one variadic operation. Selecting it pulls in the
+    /// standard InvalidInstructionData failure path but no input walk: the
+    /// instruction data pointer comes from r2 (SIMD-0321).
     #[test]
     fn dispatch_is_a_single_one_byte_operation() {
         let source = builtin("std.dispatch").unwrap();
         assert_eq!(exports(source), BTreeSet::from(["DISPATCH".to_string()]));
         assert!(source.contains("instructions:vararg"), "{source}");
-        assert!(source.contains("ldxb r0, [r2 + 0]"), "{source}");
+        assert!(source.contains("ldxb r4, [r2 + 0]"), "{source}");
 
         let out = expand(
             ".use std.dispatch : DISPATCH\n",
@@ -616,16 +618,26 @@ mod tests {
         .unwrap();
         for name in [
             ".macro DISPATCH ",
-            ".macro std_ix_data ",
-            ".macro std_acct_next ",
-            ".macro std_fail ",
+            ".macro STD_FAIL ",
             ".equ STD_ERR_INVALID_INSTRUCTION_DATA,",
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
-        for old in ["std_disp_load1", "std_disp_load8", "std_disp_case"] {
+        for old in [
+            ".macro STD_IX_DATA ",
+            "std_disp_load1",
+            "std_disp_load8",
+            "std_disp_case",
+        ] {
             assert!(!out.contains(old), "kept old dispatch API {old}\n{out}");
         }
+    }
+
+    #[test]
+    fn str_exports_def_str() {
+        let source = builtin("std.str").unwrap();
+        assert_eq!(exports(source), BTreeSet::from(["DEF_STR".to_string()]));
+        assert!(source.contains("\\name\\()_end:"), "{source}");
     }
 
     #[test]

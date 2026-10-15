@@ -16,3 +16,4 @@
 .use std.pda
 .use std.cpi
 .use std.dispatch
+.use std.str

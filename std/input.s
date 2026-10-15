@@ -29,14 +29,14 @@
 .equ MAX_GROWTH,         10240  # MAX_PERMITTED_DATA_INCREASE
 
 # ptr <- first account.
-.macro std_acct_first ptr, input
+.macro STD_ACCT_FIRST ptr, input
   mov64 \ptr, \input
   add64 \ptr, INPUT_ACCOUNTS
 .endm
 
 # ptr <- next account. Stride is 0x58 + align8(data_len + MAX_GROWTH) + 8 for a
 # real account, 8 for a duplicate. Clobbers \tmp.
-.macro std_acct_next ptr, tmp
+.macro STD_ACCT_NEXT ptr, tmp
   ldxb \tmp, [\ptr + ACCT_DUP]
   jne \tmp, ACCT_NOT_DUP, std_acct_next_dup_\@
   ldxdw \tmp, [\ptr + ACCT_DATA_LEN]
@@ -52,11 +52,11 @@ std_acct_next_done_\@:
 .endm
 
 # ptr <- account[n], counting from the input buffer. Clobbers \tmp, \n.
-.macro std_acct_nth ptr, input, n, tmp
-  std_acct_first \ptr, \input
+.macro STD_ACCT_NTH ptr, input, n, tmp
+  STD_ACCT_FIRST \ptr, \input
 std_acct_nth_loop_\@:
   jeq \n, 0, std_acct_nth_done_\@
-  std_acct_next \ptr, \tmp
+  STD_ACCT_NEXT \ptr, \tmp
   sub64 \n, 1
   ja std_acct_nth_loop_\@
 std_acct_nth_done_\@:
@@ -64,7 +64,7 @@ std_acct_nth_done_\@:
 
 # ptr <- the u64 instruction_data_len that follows the last account, i.e.
 # [ptr + 0] is the length and ptr + 8 is the data. Clobbers \tmp, \count.
-.macro std_ix_data ptr, input, count, tmp
+.macro STD_IX_DATA ptr, input, count, tmp
   ldxdw \count, [\input + INPUT_NUM_ACCOUNTS]
-  std_acct_nth \ptr, \input, \count, \tmp
+  STD_ACCT_NTH \ptr, \input, \count, \tmp
 .endm

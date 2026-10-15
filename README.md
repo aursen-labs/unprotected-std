@@ -19,7 +19,7 @@ assembler errors point at the expanded file. `charybdis clean` removes it.
 
 ```asm
 .use std.cpi                        # whole module
-.use std.cpi : std_sys_transfer     # selective — checked against what the module defines
+.use std.cpi : STD_SYS_TRANSFER     # selective — checked against what the module defines
 ```
 
 Source-to-source, before the assembler. `.use std.cpi` resolves `std/cpi.s` —
@@ -50,12 +50,13 @@ Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 
 | Module | What |
 |---|---|
-| `std.input` | Input-buffer layout + a **runtime account cursor**. A table of `.equ` offsets is only correct while every preceding account has `data_len == 0`; `std_acct_next` is correct always, duplicates included. |
+| `std.input` | Input-buffer layout + a **runtime account cursor**. A table of `.equ` offsets is only correct while every preceding account has `data_len == 0`; `STD_ACCT_NEXT` is correct always, duplicates included. |
 | `std.error` | The 26 builtin `ProgramError` codes as the runtime decodes r0 at exit — `n << 32`, mirroring [solana-program-error](https://docs.rs/solana-program-error). Custom errors are their own u32, except custom 0, which is `STD_ERR_CUSTOM_ZERO`. |
-| `std.assert` | `std_require_signer` / `_writable` / `_executable` / `_data_len` / `_owner`, exiting with your error code. |
-| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `std_sys_transfer` and `std_sys_create_account` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. |
-| `std.pda` | PDA seed array on the stack; `std_pda_check` verifies against a stored bump by recomputing the hash (~150 CU), `std_pda_find` finds the canonical bump at init (the 1500 CU syscall). See the module header. |
+| `std.assert` | `STD_REQUIRE_SIGNER` / `_writable` / `_executable` / `_data_len` / `_owner`, exiting with your error code. |
+| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `STD_SYS_TRANSFER` and `STD_SYS_CREATE_ACCOUNT` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. |
+| `std.pda` | PDA seed array on the stack; `STD_PDA_CHECK` verifies against a stored bump by recomputing the hash (~150 CU), `STD_PDA_FIND` finds the canonical bump at init (the 1500 CU syscall). See the module header. |
 | `std.dispatch` | Variadic `DISPATCH instruction1, instruction2, ...`; list position is the one-byte discriminator (`0`, `1`, ...), with empty and unknown data rejected. |
+| `std.str` | `DEF_STR name, "text"` puts the bytes in `.rodata` as `name` and defines `name_end`, so `name_end - name` is the length at assembly time. |
 
 Macros only — nothing is emitted until it is invoked, so an unused `.use` costs
 zero bytes by construction. That guarantee breaks the moment a module gains a
@@ -77,7 +78,7 @@ entrypoint:
 
 ## One upstream sbpf bug this hit
 
-**Macro arguments keep trailing comments.** `std_acct_next r7, r0  # vault`
+**Macro arguments keep trailing comments.** `STD_ACCT_NEXT r7, r0  # vault`
 passes `r0  # vault` as `\tmp`. Put comments on their own line above the
 invocation. A one-liner in `crates/assembler/src/preprocessor/`, present on
 every version including master.
