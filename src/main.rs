@@ -67,7 +67,6 @@ fn build(args: &[String]) -> Result<bool> {
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let project = cwd.file_name().unwrap_or("program".as_ref());
     let work = Path::new(WORK).join(project);
-    let work = work.as_path();
 
     let entries = fs::read_dir("src").map_err(|e| {
         format!(
@@ -101,7 +100,7 @@ fn build(args: &[String]) -> Result<bool> {
     }
     absolute_deploy_dir(&mut args)?;
     args.insert(0, "build".into());
-    sbpf(&args, work)
+    sbpf(&args, &work)
 }
 
 /// `charybdis.toml` beside the project root. Absent is fine — the defaults are
@@ -131,7 +130,7 @@ fn absolute_deploy_dir(args: &mut Vec<String>) -> Result<()> {
             return Ok(());
         }
         if (args[i] == "-d" || args[i] == "--deploy-dir") && i + 1 < args.len() {
-            args[i + 1] = absolute(&args[i + 1].clone());
+            args[i + 1] = absolute(&args[i + 1]);
             return Ok(());
         }
     }

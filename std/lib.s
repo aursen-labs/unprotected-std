@@ -8,7 +8,8 @@
 #   [r10-1080, r10-1056)  std.pda   "ProgramDerivedAddress" marker
 #   [r10-1112, r10-1080)  std.pda   derived address
 #   [r10-1120, r10-1112)  std.pda   canonical bump
-#   [r10-4096, r10-1120)  program   free for handlers and generated code
+#   [r10-4096, r10-1120)  program   free for handlers; std.stack allocates
+#                                   named slots here
 
 .use std.input
 .use std.error
@@ -17,3 +18,4 @@
 .use std.cpi
 .use std.dispatch
 .use std.str
+.use std.stack

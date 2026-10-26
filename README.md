@@ -53,9 +53,10 @@ Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 | `std.input` | Input-buffer layout + a **runtime account cursor**. A table of `.equ` offsets is only correct while every preceding account has `data_len == 0`; `STD_ACCT_NEXT` is correct always, duplicates included. |
 | `std.error` | The 26 builtin `ProgramError` codes as the runtime decodes r0 at exit — `n << 32`, mirroring [solana-program-error](https://docs.rs/solana-program-error). Custom errors are their own u32, except custom 0, which is `STD_ERR_CUSTOM_ZERO`. |
 | `std.assert` | `STD_REQUIRE_SIGNER` / `_writable` / `_executable` / `_data_len` / `_owner`, exiting with your error code. |
-| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `STD_SYS_TRANSFER` and `STD_SYS_CREATE_ACCOUNT` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. |
+| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, `STD_SYS_TRANSFER` and `STD_SYS_CREATE_ACCOUNT` (PDA-signed via the `std.pda` seed array), built from account pointers rather than hand-computed offsets. Any other CPI: `STD_CPI_BEGIN n, dlen`, one `STD_CPI_PUSH acct, writable, signer` per account (flags as immediates, no pointer held in a register), `STD_CPI_INVOKE prog, signers, nsigners`. |
 | `std.pda` | PDA seed array on the stack; `STD_PDA_CHECK` verifies against a stored bump by recomputing the hash (~150 CU), `STD_PDA_FIND` finds the canonical bump at init (the 1500 CU syscall). See the module header. |
-| `std.dispatch` | Variadic `DISPATCH instruction1, instruction2, ...`; list position is the one-byte discriminator (`0`, `1`, ...), with empty and unknown data rejected. |
+| `std.dispatch` | `STD_SWITCH reg, default, t0, t1, ...` jumps to the target at position `reg`, else `default`. Variadic `DISPATCH instruction1, instruction2, ...` does the same on the first data byte; list position is the one-byte discriminator (`0`, `1`, ...), with empty and unknown data rejected. |
+| `std.stack` | `STD_STACK_ALLOC name, size` names an 8-aligned stack slot below std's reserved region (`[r10 - name]`); `STD_STACK_RESET` frees them all so the next handler reuses the bytes. Assembly-time only. |
 | `std.str` | `DEF_STR name, "text"` puts the bytes in `.rodata` as `name` and defines `name_end`, so `name_end - name` is the length at assembly time. |
 
 Macros only — nothing is emitted until it is invoked, so an unused `.use` costs

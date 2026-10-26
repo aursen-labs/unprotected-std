@@ -1,4 +1,15 @@
-# std.dispatch — variadic one-byte instruction dispatch for ABIv0/v1.
+# std.dispatch — variadic jump tables: STD_SWITCH on any register, and
+# DISPATCH, the one-byte instruction dispatch for ABIv0/v1.
+#
+#   STD_SWITCH reg, default, target0, target1, ...
+#
+# Jumps to the target whose position equals \reg: target0 for 0, target1
+# for 1, and so on; any other value jumps to \default. One jeq per target,
+# so a lookup costs position + 1 instructions. Values are compared as
+# immediates — fine for tags and discriminators, which are small.
+#
+#   ldxb r3, [r2 + 3]
+#   STD_SWITCH r3, error_invalid_assertion, mw_value, mw_data, mw_account
 #
 #   DISPATCH instruction1, instruction2, ...
 #
@@ -14,6 +25,18 @@
 .use std.error : STD_ERR_INVALID_INSTRUCTION_DATA
 .use std.assert : STD_FAIL
 
+.macro STD_SWITCH reg, default, target0, targets:vararg
+  jeq \reg, 0, \target0
+  .equ STD_SWITCH_N, 1
+  .irp target, \targets
+    jeq \reg, STD_SWITCH_N, \target
+    .equ STD_SWITCH_N, STD_SWITCH_N + 1
+  .endr
+  ja \default
+.endm
+
+# Not built on STD_SWITCH: the switch's closing `ja` would land on the very
+# next instruction, costing a slot and a CU on the reject path.
 .macro DISPATCH instruction1, instructions:vararg
   ldxdw r4, [r2 - 8]
   jeq r4, 0, dispatch_invalid_\@

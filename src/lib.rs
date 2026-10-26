@@ -14,6 +14,7 @@
 //! conditions, because the upstream `.if` evaluator takes number literals only.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
@@ -64,6 +65,7 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.pda" => include_str!("../std/pda.s"),
         "std.dispatch" => include_str!("../std/dispatch.s"),
         "std.str" => include_str!("../std/str.s"),
+        "std.stack" => include_str!("../std/stack.s"),
         _ => return None,
     })
 }
@@ -81,9 +83,10 @@ pub fn fs_modules(paths: Vec<PathBuf>) -> impl Fn(&str) -> Result<String> {
                     .iter()
                     .map(|dir| dir.join(&relative).display().to_string())
                     .collect();
-                match tried.is_empty() {
-                    true => format!("module `{module}` not found"),
-                    false => format!("module `{module}` not found (tried {})", tried.join(", ")),
+                if tried.is_empty() {
+                    format!("module `{module}` not found")
+                } else {
+                    format!("module `{module}` not found (tried {})", tried.join(", "))
                 }
             })
     }
@@ -222,7 +225,7 @@ impl Expander<'_> {
                 // ones inherited from here up.
                 let child_want = (imports.is_some() || want.is_some()).then(|| {
                     let mut want = extra.clone();
-                    want.extend(imports.iter().flatten().map(|name| name.to_string()));
+                    want.extend(imports.iter().flatten().map(ToString::to_string));
                     want
                 });
                 if emit {
@@ -349,7 +352,7 @@ fn split_items(src: &str) -> Vec<Item> {
 /// line naming a macro does not drag it in.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
-        .flat_map(|line| line.split('#').next())
+        .filter_map(|line| line.split('#').next())
         .flat_map(|code| code.split(|c: char| !(c.is_alphanumeric() || c == '_')))
         .filter(|word| is_ident(word))
 }
@@ -430,9 +433,9 @@ pub fn exports(src: &str) -> BTreeSet<String> {
 /// Replace define names with their values, on `.if` lines only — upstream
 /// `.if` evaluates number literals and nothing else. Narrow on purpose:
 /// rewriting every line would clobber labels that share a name.
-fn substitute(line: &str, defines: &BTreeMap<String, i64>) -> String {
+fn substitute<'a>(line: &'a str, defines: &BTreeMap<String, i64>) -> Cow<'a, str> {
     if defines.is_empty() || !line.trim_start().starts_with(".if") {
-        return line.to_string();
+        return Cow::Borrowed(line);
     }
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -449,7 +452,7 @@ fn substitute(line: &str, defines: &BTreeMap<String, i64>) -> String {
         }
         rest = tail;
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -600,14 +603,19 @@ mod tests {
         }
     }
 
-    /// Dispatch exposes one variadic operation. Selecting it pulls in the
-    /// standard InvalidInstructionData failure path but no input walk: the
-    /// instruction data pointer comes from r2 (SIMD-0321).
+    /// Dispatch exposes two variadic operations, DISPATCH and STD_SWITCH.
+    /// Selecting DISPATCH pulls in the standard InvalidInstructionData
+    /// failure path but not the switch, and no input walk: the instruction
+    /// data pointer comes from r2 (SIMD-0321).
     #[test]
     fn dispatch_is_a_single_one_byte_operation() {
         let source = builtin("std.dispatch").unwrap();
-        assert_eq!(exports(source), BTreeSet::from(["DISPATCH".to_string()]));
+        assert_eq!(
+            exports(source),
+            BTreeSet::from(["DISPATCH".to_string(), "STD_SWITCH".to_string()])
+        );
         assert!(source.contains("instructions:vararg"), "{source}");
+        assert!(source.contains("targets:vararg"), "{source}");
         assert!(source.contains("ldxb r4, [r2 + 0]"), "{source}");
 
         let out = expand(
@@ -616,6 +624,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
+        assert!(!out.contains(".macro STD_SWITCH "), "{out}");
         for name in [
             ".macro DISPATCH ",
             ".macro STD_FAIL ",
@@ -638,6 +647,46 @@ mod tests {
         let source = builtin("std.str").unwrap();
         assert_eq!(exports(source), BTreeSet::from(["DEF_STR".to_string()]));
         assert!(source.contains("\\name\\()_end:"), "{source}");
+    }
+
+    /// Selecting the allocator brings the stack base it counts from.
+    #[test]
+    fn stack_alloc_brings_its_base() {
+        let out = expand(
+            ".use std.stack : STD_STACK_ALLOC\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro STD_STACK_ALLOC ",
+            ".equ STD_STACK_BASE, 1120",
+            ".equ STD_STACK_TOP, STD_STACK_BASE",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        assert!(!out.contains(".macro STD_STACK_RESET"), "{out}");
+    }
+
+    /// The CPI builder reaches into std.stack for its regions and reuses
+    /// STD_CPI_INFO and the account cursor for each pushed account.
+    #[test]
+    fn cpi_builder_brings_stack_and_info() {
+        let out = expand(
+            ".use std.cpi : STD_CPI_BEGIN, STD_CPI_PUSH, STD_CPI_INVOKE\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro STD_STACK_ALLOC ",
+            ".macro STD_CPI_INFO ",
+            ".macro STD_ACCT_NEXT ",
+            ".equ CPI_INFO_SIZE,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        assert!(!out.contains(".macro STD_SYS_TRANSFER "), "{out}");
     }
 
     #[test]

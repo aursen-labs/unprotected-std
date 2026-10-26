@@ -11,13 +11,14 @@ use {
     solana_instruction::{AccountMeta, Instruction},
     solana_pubkey::Pubkey,
     solana_system_interface::program as system_program,
-    std::{env, fs, path::Path, process::Command},
+    std::{env, fs, path::Path, process::Command, sync::OnceLock},
 };
 
 const PROGRAM_ID: Pubkey = Pubkey::new_from_array([7u8; 32]);
 const OWNER: Pubkey = Pubkey::new_from_array([9u8; 32]);
 const INIT: u8 = 0;
 const CHECK: u8 = 1;
+const INIT_PUSH: u8 = 2;
 const VAULT_LAMPORTS: u64 = 10_000_000;
 
 /// Assemble one source file as a `vault` program in a scratch project and
@@ -48,14 +49,19 @@ fn build_program(tag: &str, config: &Path, source: &Path) -> Option<Vec<u8>> {
     Some(elf)
 }
 
-fn build_fixture() -> Option<Vec<u8>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture = root.join("tests/mollusk");
-    build_program(
-        "mollusk",
-        &fixture.join("charybdis.toml"),
-        &fixture.join("src/vault/vault.s"),
-    )
+/// Built once: tests run in parallel and would race on the scratch project.
+fn build_fixture() -> Option<&'static [u8]> {
+    static ELF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture = root.join("tests/mollusk");
+        build_program(
+            "mollusk",
+            &fixture.join("charybdis.toml"),
+            &fixture.join("src/vault/vault.s"),
+        )
+    })
+    .as_deref()
 }
 
 fn build_vault_example() -> Option<Vec<u8>> {
@@ -139,10 +145,53 @@ fn vault_example_dispatches_deposit() {
     );
 }
 
+/// The STD_CPI_BEGIN / PUSH / INVOKE builder does the same PDA-signed
+/// CreateAccount as STD_SYS_CREATE_ACCOUNT: same account, same bump.
+#[test]
+fn cpi_builder_matches_create_account() {
+    let Some(elf) = build_fixture() else { return };
+    let mollusk = mollusk(elf);
+    let (vault, bump) = Pubkey::find_program_address(&[b"vault", OWNER.as_ref()], &PROGRAM_ID);
+    let accounts = vec![
+        (OWNER, wallet(1_000_000_000)),
+        (vault, wallet(0)),
+        (system_program::ID, system_account()),
+    ];
+
+    let mut created = Vec::new();
+    for disc in [INIT, INIT_PUSH] {
+        let result = mollusk.process_instruction(&instruction(vec![disc], true, vault), &accounts);
+        assert_eq!(
+            result.program_result,
+            ProgramResult::Success,
+            "disc {disc}: {:?}",
+            result.raw_result
+        );
+        eprintln!("disc {disc}: {} CU", result.compute_units_consumed);
+        created.push(result.get_account(&vault).unwrap().clone());
+    }
+    assert_eq!(created[1].owner, PROGRAM_ID);
+    assert_eq!(created[1].lamports, VAULT_LAMPORTS);
+    assert_eq!(created[1].data.len(), 41);
+    assert_eq!(created[1].data[40], bump);
+    assert_eq!(created[0], created[1]);
+
+    // the vault is pushed as signer, but only its seeds can make that true
+    let impostor = Pubkey::new_from_array([3u8; 32]);
+    let accounts = vec![
+        (OWNER, wallet(1_000_000_000)),
+        (impostor, wallet(0)),
+        (system_program::ID, system_account()),
+    ];
+    let result =
+        mollusk.process_instruction(&instruction(vec![INIT_PUSH], true, impostor), &accounts);
+    assert!(matches!(result.program_result, ProgramResult::Failure(_)));
+}
+
 #[test]
 fn init_then_check_runs_end_to_end() {
     let Some(elf) = build_fixture() else { return };
-    let mollusk = mollusk(&elf);
+    let mollusk = mollusk(elf);
     let (vault, bump) = Pubkey::find_program_address(&[b"vault", OWNER.as_ref()], &PROGRAM_ID);
 
     // init: canonical-bump find, PDA-signed CreateAccount, bump stored

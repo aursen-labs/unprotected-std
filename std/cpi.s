@@ -14,6 +14,7 @@
 #                    is_executable 50
 
 .use std.input
+.use std.stack
 
 .equ STD_CPI_FRAME, 256
 
@@ -191,5 +192,87 @@ std_sys_create_account_signed_\@:
   mov64 r5, 1
 std_sys_create_account_call_\@:
   mov64 r3, 2
+  call sol_invoke_signed_c
+.endm
+
+# Any CPI, built one account at a time so no account pointer has to stay in
+# a register until the call — a 12-account instruction needs 12 pointers and
+# r6-r9 holds 4. Every entry lands at an assembly-time offset from r10.
+#
+#   STD_CPI_BEGIN 2, 12                   # 2 accounts, 12 data bytes
+#   STD_CPI_PUSH r6, 1, 1, r3, r4         # writable signer
+#   STD_CPI_PUSH r7, 1, 0, r3, r4         # writable
+#   stw [r10 - STD_CPI_DATA + 0], 2
+#   stxdw [r10 - STD_CPI_DATA + 4], r9
+#   STD_CPI_INVOKE r8, 0, 0               # no PDA signers
+#
+# The account list is in push order; its flags are the immediates the callee
+# expects (an IDL's writable / signer), not copies of the caller's input
+# record, so a PDA signer is pushed with signer = 1. The runtime still refuses
+# any privilege the caller does not hold.
+#
+# STD_CPI_BEGIN allocates the AccountMeta, AccountInfo, Instruction and data
+# regions with std.stack, so they never overlap std's frame or the program's
+# other slots, and the std.pda seed array survives. Write the instruction
+# data at [r10 - STD_CPI_DATA + k]. \n and \dlen are literals or single
+# symbols (see the evaluator note in std/stack.s).
+#
+# ponytail: no check that the pushes match \n — more pushes than \n
+# overwrite the next region. The count passed to the runtime is the push
+# count. Checks wait for .if over symbols.
+.macro STD_CPI_BEGIN n, dlen
+  .equ STD_CPI_SIZE, \n * CPI_META_SIZE
+  STD_STACK_ALLOC STD_CPI_METAS, STD_CPI_SIZE
+  .equ STD_CPI_SIZE, \n * CPI_INFO_SIZE
+  STD_STACK_ALLOC STD_CPI_INFOS, STD_CPI_SIZE
+  STD_STACK_ALLOC STD_CPI_IX, CPI_IX_SIZE
+  STD_STACK_ALLOC STD_CPI_DATA, \dlen
+  .equ STD_CPI_DLEN, \dlen
+  # write cursors, as negative offsets from r10
+  .equ STD_CPI_META_AT, 0 - STD_CPI_METAS
+  .equ STD_CPI_INFO_AT, 0 - STD_CPI_INFOS
+  .equ STD_CPI_N, 0
+.endm
+
+# Append account pointer \acct with AccountMeta flags \writable and \signer
+# (immediates, 0 or 1). \acct is any register but \t0 and \t1. Clobbers \t0
+# and \t1.
+.macro STD_CPI_PUSH acct, writable, signer, t0, t1
+  mov64 \t0, \acct
+  add64 \t0, ACCT_KEY
+  stxdw [r10 + STD_CPI_META_AT + 0], \t0
+  stb [r10 + STD_CPI_META_AT + 8], \writable
+  stb [r10 + STD_CPI_META_AT + 9], \signer
+  STD_CPI_INFO r10, STD_CPI_INFO_AT, \acct, \t0, \t1
+  .equ STD_CPI_META_AT, STD_CPI_META_AT + CPI_META_SIZE
+  .equ STD_CPI_INFO_AT, STD_CPI_INFO_AT + CPI_INFO_SIZE
+  .equ STD_CPI_N, STD_CPI_N + 1
+.endm
+
+# Invoke the program whose *account pointer* is \prog with the pushed
+# accounts and the data region. \signers points at \nsigners SolSignerSeeds
+# entries ({seed array*, count}, 16 bytes each — std.pda builds the seed
+# arrays); pass 0, 0 when no PDA signs. \prog is any register, \signers any
+# but r0, \nsigners an immediate. Clobbers r0-r5.
+.macro STD_CPI_INVOKE prog, signers, nsigners
+  mov64 r0, \prog
+  add64 r0, ACCT_KEY
+  stxdw [r10 - STD_CPI_IX + 0], r0
+  mov64 r0, r10
+  sub64 r0, STD_CPI_METAS
+  stxdw [r10 - STD_CPI_IX + 8], r0
+  stdw [r10 - STD_CPI_IX + 16], STD_CPI_N
+  mov64 r0, r10
+  sub64 r0, STD_CPI_DATA
+  stxdw [r10 - STD_CPI_IX + 24], r0
+  stdw [r10 - STD_CPI_IX + 32], STD_CPI_DLEN
+
+  mov64 r4, \signers
+  mov64 r5, \nsigners
+  mov64 r1, r10
+  sub64 r1, STD_CPI_IX
+  mov64 r2, r10
+  sub64 r2, STD_CPI_INFOS
+  mov64 r3, STD_CPI_N
   call sol_invoke_signed_c
 .endm
