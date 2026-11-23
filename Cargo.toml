@@ -17,3 +17,10 @@ description = "A .use module layer and standard library for sBPF assembly"
 
 [dependencies]
 
+[dev-dependencies]
+mollusk-svm = "=0.15.0"
+solana-account = "=4.3.2"
+solana-instruction = "=3.4.1"
+solana-pubkey = { version = "=4.2.1", features = ["curve25519"] }
+solana-system-interface = "=3.2.0"
+

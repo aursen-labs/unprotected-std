@@ -34,3 +34,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install stable
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      # the assembly and Mollusk tests need the sbpf toolchain; cache the
+      # binary so the install cost is paid once per version
+      - uses: actions/cache@v4
+        id: sbpf
+        with:
+          path: ~/.cargo/bin/sbpf
+          key: sbpf-0.3.0-${{ runner.os }}
+      - name: Install sbpf
+        if: steps.sbpf.outputs.cache-hit != 'true'
+        run: cargo install sbpf --locked --version 0.3.0
+      - name: cargo test
+        run: cargo test --workspace

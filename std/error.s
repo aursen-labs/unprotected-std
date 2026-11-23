@@ -6,8 +6,8 @@
 #
 # A custom error is its own u32 value in the low half, with one exception:
 # custom 0 would be indistinguishable from success, so the runtime maps it to
-# STD_ERR_CUSTOM_ZERO. Use `std_fail 42` for custom error 42, and
-# `std_fail STD_ERR_CUSTOM_ZERO` for custom error 0.
+# STD_ERR_CUSTOM_ZERO. Use `STD_FAIL 42` for custom error 42, and
+# `STD_FAIL STD_ERR_CUSTOM_ZERO` for custom error 0.
 
 .equ STD_ERR_CUSTOM_ZERO,                    0x100000000
 .equ STD_ERR_INVALID_ARGUMENT,               0x200000000

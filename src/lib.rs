@@ -5,7 +5,7 @@
 //! and recurses. Output is a flat `.s` file the assembler already understands
 //! — no fork of the sbpf parser.
 //!
-//! `.use std.cpi : std_sys_transfer` emits only that definition and whatever it
+//! `.use std.cpi : STD_SYS_TRANSFER` emits only that definition and whatever it
 //! reaches, transitively and across modules. `.use std.cpi` with no list emits
 //! the module whole.
 //!
@@ -14,6 +14,7 @@
 //! conditions, because the upstream `.if` evaluator takes number literals only.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
@@ -61,6 +62,10 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.error" => include_str!("../std/error.s"),
         "std.assert" => include_str!("../std/assert.s"),
         "std.cpi" => include_str!("../std/cpi.s"),
+        "std.pda" => include_str!("../std/pda.s"),
+        "std.dispatch" => include_str!("../std/dispatch.s"),
+        "std.str" => include_str!("../std/str.s"),
+        "std.stack" => include_str!("../std/stack.s"),
         _ => return None,
     })
 }
@@ -78,9 +83,10 @@ pub fn fs_modules(paths: Vec<PathBuf>) -> impl Fn(&str) -> Result<String> {
                     .iter()
                     .map(|dir| dir.join(&relative).display().to_string())
                     .collect();
-                match tried.is_empty() {
-                    true => format!("module `{module}` not found"),
-                    false => format!("module `{module}` not found (tried {})", tried.join(", ")),
+                if tried.is_empty() {
+                    format!("module `{module}` not found")
+                } else {
+                    format!("module `{module}` not found (tried {})", tried.join(", "))
                 }
             })
     }
@@ -219,7 +225,7 @@ impl Expander<'_> {
                 // ones inherited from here up.
                 let child_want = (imports.is_some() || want.is_some()).then(|| {
                     let mut want = extra.clone();
-                    want.extend(imports.iter().flatten().map(|name| name.to_string()));
+                    want.extend(imports.iter().flatten().map(ToString::to_string));
                     want
                 });
                 if emit {
@@ -346,7 +352,7 @@ fn split_items(src: &str) -> Vec<Item> {
 /// line naming a macro does not drag it in.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
-        .flat_map(|line| line.split('#').next())
+        .filter_map(|line| line.split('#').next())
         .flat_map(|code| code.split(|c: char| !(c.is_alphanumeric() || c == '_')))
         .filter(|word| is_ident(word))
 }
@@ -427,9 +433,9 @@ pub fn exports(src: &str) -> BTreeSet<String> {
 /// Replace define names with their values, on `.if` lines only — upstream
 /// `.if` evaluates number literals and nothing else. Narrow on purpose:
 /// rewriting every line would clobber labels that share a name.
-fn substitute(line: &str, defines: &BTreeMap<String, i64>) -> String {
+fn substitute<'a>(line: &'a str, defines: &BTreeMap<String, i64>) -> Cow<'a, str> {
     if defines.is_empty() || !line.trim_start().starts_with(".if") {
-        return line.to_string();
+        return Cow::Borrowed(line);
     }
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -446,7 +452,7 @@ fn substitute(line: &str, defines: &BTreeMap<String, i64>) -> String {
         }
         rest = tail;
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -519,10 +525,13 @@ mod tests {
     fn std_library_resolves() {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
-            "std_acct_next",
-            "std_require_signer",
-            "std_sys_transfer",
-            "STD_ERR_INCORRECT_AUTHORITY",
+            ".macro STD_ACCT_NEXT ",
+            ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_SYS_TRANSFER ",
+            ".macro STD_SYS_CREATE_ACCOUNT ",
+            ".macro STD_PDA_CHECK ",
+            ".macro DISPATCH ",
+            ".equ STD_ERR_INCORRECT_AUTHORITY,",
         ] {
             assert!(out.contains(name), "missing {name}");
         }
@@ -533,30 +542,151 @@ mod tests {
     #[test]
     fn selective_import_prunes() {
         let out = expand(
-            ".use std.cpi : std_sys_transfer\n",
+            ".use std.cpi : STD_SYS_TRANSFER\n",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
         .unwrap();
         for name in [
-            "std_sys_transfer",
-            "std_cpi_meta",     // called by std_sys_transfer
+            "STD_SYS_TRANSFER",
+            "STD_CPI_META",     // called by STD_SYS_TRANSFER
             "STD_SYS_TRANSFER", // named by its body
             "ACCT_KEY",         // reached through std.cpi -> std.input
-            "std_acct_next",
-            "MAX_GROWTH", // reached through std_acct_next
+            "STD_ACCT_NEXT",
+            "MAX_GROWTH", // reached through STD_ACCT_NEXT
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
         for name in [
-            "STD_SYS_TRANSFER_FRAME",
-            "CPI_META_SIZE",
-            "INPUT_NUM_ACCOUNTS",
-            "std_acct_nth",
-            "std_ix_data",
+            ".equ STD_CPI_FRAME,",
+            ".equ CPI_META_SIZE,",
+            ".equ INPUT_NUM_ACCOUNTS,",
+            ".macro STD_ACCT_NTH ",
+            ".macro STD_IX_DATA ",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
         }
+    }
+
+    /// A named import from std.pda reaches across modules: the compare it
+    /// invokes in std.assert, the exit it invokes there, and the input-layout
+    /// offset it names — and nothing else from those modules.
+    #[test]
+    fn selective_import_reaches_across_modules() {
+        let out = expand(
+            ".use std.pda : STD_PDA_CHECK\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro STD_PDA_CHECK ",
+            ".macro STD_PDA_REQUIRE_DERIVED ",
+            ".macro STD_PDA_STAGE8 ",
+            ".macro STD_REQUIRE_MEM_EQ32 ",
+            ".macro STD_FAIL ",
+            ".equ STD_PDA_MARKER,",
+            ".equ STD_PDA_ADDR,",
+            ".equ ACCT_KEY,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        for name in [
+            ".macro STD_PDA_FIND ",
+            ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_REQUIRE_MEM32 ",
+            ".macro STD_ACCT_NEXT ",
+            ".equ STD_PDA_BUMP,",
+            ".equ STD_PDA_SEEDS,",
+        ] {
+            assert!(!out.contains(name), "kept unused {name}\n{out}");
+        }
+    }
+
+    /// Dispatch exposes two variadic operations, DISPATCH and STD_SWITCH.
+    /// Selecting DISPATCH pulls in the standard InvalidInstructionData
+    /// failure path but not the switch, and no input walk: the instruction
+    /// data pointer comes from r2 (SIMD-0321).
+    #[test]
+    fn dispatch_is_a_single_one_byte_operation() {
+        let source = builtin("std.dispatch").unwrap();
+        assert_eq!(
+            exports(source),
+            BTreeSet::from(["DISPATCH".to_string(), "STD_SWITCH".to_string()])
+        );
+        assert!(source.contains("instructions:vararg"), "{source}");
+        assert!(source.contains("targets:vararg"), "{source}");
+        assert!(source.contains("ldxb r4, [r2 + 0]"), "{source}");
+
+        let out = expand(
+            ".use std.dispatch : DISPATCH\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!out.contains(".macro STD_SWITCH "), "{out}");
+        for name in [
+            ".macro DISPATCH ",
+            ".macro STD_FAIL ",
+            ".equ STD_ERR_INVALID_INSTRUCTION_DATA,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        for old in [
+            ".macro STD_IX_DATA ",
+            "std_disp_load1",
+            "std_disp_load8",
+            "std_disp_case",
+        ] {
+            assert!(!out.contains(old), "kept old dispatch API {old}\n{out}");
+        }
+    }
+
+    #[test]
+    fn str_exports_def_str() {
+        let source = builtin("std.str").unwrap();
+        assert_eq!(exports(source), BTreeSet::from(["DEF_STR".to_string()]));
+        assert!(source.contains("\\name\\()_end:"), "{source}");
+    }
+
+    /// Selecting the allocator brings the stack base it counts from.
+    #[test]
+    fn stack_alloc_brings_its_base() {
+        let out = expand(
+            ".use std.stack : STD_STACK_ALLOC\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro STD_STACK_ALLOC ",
+            ".equ STD_STACK_BASE, 1120",
+            ".equ STD_STACK_TOP, STD_STACK_BASE",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        assert!(!out.contains(".macro STD_STACK_RESET"), "{out}");
+    }
+
+    /// The CPI builder reaches into std.stack for its regions and reuses
+    /// STD_CPI_INFO and the account cursor for each pushed account.
+    #[test]
+    fn cpi_builder_brings_stack_and_info() {
+        let out = expand(
+            ".use std.cpi : STD_CPI_BEGIN, STD_CPI_PUSH, STD_CPI_INVOKE\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for name in [
+            ".macro STD_STACK_ALLOC ",
+            ".macro STD_CPI_INFO ",
+            ".macro STD_ACCT_NEXT ",
+            ".equ CPI_INFO_SIZE,",
+        ] {
+            assert!(out.contains(name), "missing {name}\n{out}");
+        }
+        assert!(!out.contains(".macro STD_SYS_TRANSFER "), "{out}");
     }
 
     #[test]
