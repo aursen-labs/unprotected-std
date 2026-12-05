@@ -1343,7 +1343,6 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
     let mollusk = mollusk(elf);
 
     // 1. O(1) SIMD-0449 account access across 16 accounts (including a duplicate!)
-    //    compared directly against linear walk STD_ACCT_NTH.
     let keys: Vec<Pubkey> = (60u8..75u8)
         .map(|b| Pubkey::new_from_array([b; 32]))
         .collect();
@@ -1389,27 +1388,6 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
         assert_eq!(&direct.return_data[0..32], PROGRAM_ID.as_ref());
         assert_eq!(&direct.return_data[32..64], keys[0].as_ref());
         assert_eq!(&direct.return_data[64..96], want_key.as_ref());
-
-        if idx == 14 {
-            let walked = mollusk.process_instruction(
-                &Instruction {
-                    program_id: PROGRAM_ID,
-                    accounts: metas.clone(),
-                    data: vec![1, idx],
-                },
-                &accts,
-            );
-            assert_eq!(walked.program_result, ProgramResult::Success);
-            assert_eq!(direct.return_data, walked.return_data);
-            eprintln!(
-                "16-account lookup CU: SIMD-0449 direct {} vs linear walk {}",
-                direct.compute_units_consumed, walked.compute_units_consumed
-            );
-            assert!(
-                direct.compute_units_consumed < walked.compute_units_consumed,
-                "SIMD-0449 direct lookup must beat linear walk"
-            );
-        }
     }
 
     // 2. Pinocchio v0.12 original_data_len snapshot + multi-realloc guard:
@@ -1435,7 +1413,7 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
         r_accts.push((*k, wallet(1_000)));
     }
 
-    let mut ok_data = vec![2u8];
+    let mut ok_data = vec![1u8];
     ok_data.extend_from_slice(&5_100u64.to_le_bytes());
     ok_data.extend_from_slice(&10_340u64.to_le_bytes());
     let res = mollusk.process_instruction(
@@ -1457,7 +1435,7 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
     assert_eq!(&resized.data[..100], &[0x5a; 100]);
     assert!(resized.data[100..].iter().all(|&b| b == 0));
 
-    let mut bad_data = vec![2u8];
+    let mut bad_data = vec![1u8];
     bad_data.extend_from_slice(&6_100u64.to_le_bytes());
     bad_data.extend_from_slice(&12_100u64.to_le_bytes());
     let res = mollusk.process_instruction(
@@ -1482,7 +1460,7 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
                 AccountMeta::new(r_key, false),
                 AccountMeta::new(dest, false),
             ],
-            data: vec![3],
+            data: vec![2],
         },
         &[
             (
@@ -1520,7 +1498,7 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
         &Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![AccountMeta::new_readonly(ixs_key, false)],
-            data: vec![4, 1],
+            data: vec![3, 1],
         },
         &[(
             ixs_key,

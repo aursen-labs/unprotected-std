@@ -51,52 +51,6 @@ std_acct_close_owner_\@:
   STD_MEMZERO32 \acct, ACCT_OWNER
 .endm
 
-# Resize \acct's data length to \new_len, exiting \err if \new_len exceeds
-# current data_len + MAX_GROWTH. Does not zero newly grown bytes; use
-# STD_ACCT_REALLOC_ZERO when growing an account that may have been shrunk
-# earlier in the same transaction.
-#
-# \t0 must be distinct from \acct and \new_len (and not r0). Clobbers \t0
-# (and r0 on failure).
-.macro STD_ACCT_REALLOC acct, new_len, err, t0
-  ldxdw \t0, [\acct + ACCT_DATA_LEN]
-  add64 \t0, MAX_GROWTH
-  jge \t0, MAX_GROWTH, std_acct_realloc_ovf_\@
-  STD_FAIL \err
-std_acct_realloc_ovf_\@:
-  jle \new_len, \t0, std_acct_realloc_ok_\@
-  STD_FAIL \err
-std_acct_realloc_ok_\@:
-  mov64 \t0, \new_len
-  stxdw [\acct + ACCT_DATA_LEN], \t0
-.endm
-
-# Resize \acct's data length to \new_len with MAX_GROWTH bounds check, zeroing
-# the newly grown tail [old_len .. new_len) via sol_memset_ when growing.
-# \acct and \new_len must live outside r0-r5 (or \new_len an immediate < 2^31).
-# Clobbers r0-r5.
-.macro STD_ACCT_REALLOC_ZERO acct, new_len, err
-  ldxdw r4, [\acct + ACCT_DATA_LEN]
-  mov64 r5, r4
-  add64 r5, MAX_GROWTH
-  jge r5, MAX_GROWTH, std_acct_realloc_z_ovf_\@
-  STD_FAIL \err
-std_acct_realloc_z_ovf_\@:
-  mov64 r3, \new_len
-  jle r3, r5, std_acct_realloc_z_ok_\@
-  STD_FAIL \err
-std_acct_realloc_z_ok_\@:
-  stxdw [\acct + ACCT_DATA_LEN], r3
-  jle r3, r4, std_acct_realloc_z_done_\@
-  sub64 r3, r4
-  mov64 r1, \acct
-  add64 r1, ACCT_DATA
-  add64 r1, r4
-  mov64 r2, 0
-  call sol_memset_
-std_acct_realloc_z_done_\@:
-.endm
-
 # Snapshot \acct's entrypoint data_len (u32) into the 4-byte reserved header
 # slot ACCT_ORIG_DATA_LEN (offset 0x04), matching Pinocchio v0.12's
 # account-resize tracking so multiple reallocs stay bounded against the true
@@ -133,37 +87,39 @@ std_acct_snap_tail_\@:
 std_acct_snap_done_\@:
 .endm
 
-# Multi-realloc-safe resize: checks \new_len <= original_data_len + MAX_GROWTH
-# using the snapshot stored by STD_ACCT_SNAPSHOT_LEN / STD_ACCT_SNAPSHOT_ALL.
+# Resize \acct's data length to \new_len, bounded by
+# original_data_len + MAX_GROWTH (requires STD_ACCT_SNAPSHOT_LEN or
+# STD_ACCT_SNAPSHOT_ALL before the first realloc).
 # \t0 must be distinct from \acct and \new_len (and not r0). Clobbers \t0.
-.macro STD_ACCT_REALLOC_ORIG acct, new_len, err, t0
+.macro STD_ACCT_REALLOC acct, new_len, err, t0
   ldxw \t0, [\acct + ACCT_ORIG_DATA_LEN]
   add64 \t0, MAX_GROWTH
-  jle \new_len, \t0, std_acct_realloc_orig_ok_\@
+  jle \new_len, \t0, std_acct_realloc_ok_\@
   STD_FAIL \err
-std_acct_realloc_orig_ok_\@:
+std_acct_realloc_ok_\@:
   mov64 \t0, \new_len
   stxdw [\acct + ACCT_DATA_LEN], \t0
 .endm
 
-# Multi-realloc-safe resize with zero-initialization of newly grown bytes
+# Resize \acct's data length to \new_len (bounded by
+# original_data_len + MAX_GROWTH) and zero-initialize any newly grown bytes
 # [old_len .. new_len). \acct and \new_len must live outside r0-r5 (or
 # \new_len an immediate < 2^31). Clobbers r0-r5.
-.macro STD_ACCT_REALLOC_ORIG_ZERO acct, new_len, err
+.macro STD_ACCT_REALLOC_ZERO acct, new_len, err
   ldxw r5, [\acct + ACCT_ORIG_DATA_LEN]
   add64 r5, MAX_GROWTH
   mov64 r3, \new_len
-  jle r3, r5, std_acct_realloc_oz_ok_\@
+  jle r3, r5, std_acct_realloc_z_ok_\@
   STD_FAIL \err
-std_acct_realloc_oz_ok_\@:
+std_acct_realloc_z_ok_\@:
   ldxdw r4, [\acct + ACCT_DATA_LEN]
   stxdw [\acct + ACCT_DATA_LEN], r3
-  jle r3, r4, std_acct_realloc_oz_done_\@
+  jle r3, r4, std_acct_realloc_z_done_\@
   sub64 r3, r4
   mov64 r1, \acct
   add64 r1, ACCT_DATA
   add64 r1, r4
   mov64 r2, 0
   call sol_memset_
-std_acct_realloc_oz_done_\@:
+std_acct_realloc_z_done_\@:
 .endm

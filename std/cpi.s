@@ -38,8 +38,8 @@
 # lamports, data_len, data, owner), zeroing bytes 48..55 in one store so
 # is_signer/is_writable/executable hold valid bool values (0) even on a reused
 # stack frame (privileges come from AccountMeta). Safe even after realloc.
-# Only uses \t0 (\t1 kept in signature for compatibility). Clobbers \t0.
-.macro STD_CPI_INFO dst, off, acct, t0, t1
+# Clobbers \t0.
+.macro STD_CPI_INFO dst, off, acct, t0
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
   stxdw [\dst + \off + 0], \t0
@@ -95,8 +95,8 @@
 
   mov64 r2, r1
   sub64 r2, 112
-  STD_CPI_INFO r2, 0,  \from, r3, r4
-  STD_CPI_INFO r2, 56, \to,   r3, r4
+  STD_CPI_INFO r2, 0,  \from, r3
+  STD_CPI_INFO r2, 56, \to,   r3
 
   mov64 r3, 2
   mov64 r4, 0
@@ -159,8 +159,8 @@
 
   mov64 r2, r10
   sub64 r2, STD_SCA_INFOS
-  STD_CPI_INFO r2, 0,  \payer, r3, r4
-  STD_CPI_INFO r2, 56, \new,   r3, r4
+  STD_CPI_INFO r2, 0,  \payer, r3
+  STD_CPI_INFO r2, 56, \new,   r3
 
   mov64 r4, 0
   mov64 r5, \nseeds
@@ -178,8 +178,8 @@ std_sys_create_account_call_\@:
 # r6-r9 holds 4. Every entry lands at an assembly-time offset from r10.
 #
 #   STD_CPI_BEGIN 2, 12                   # 2 accounts, 12 data bytes
-#   STD_CPI_PUSH r6, 1, 1, r3, r4         # writable signer
-#   STD_CPI_PUSH r7, 1, 0, r3, r4         # writable
+#   STD_CPI_PUSH r6, 1, 1, r3             # writable signer
+#   STD_CPI_PUSH r7, 1, 0, r3             # writable
 #   stw [r10 - STD_CPI_DATA + 0], 2
 #   stxdw [r10 - STD_CPI_DATA + 4], r9
 #   STD_CPI_INVOKE r8, 0, 0               # no PDA signers
@@ -213,16 +213,15 @@ std_sys_create_account_call_\@:
 .endm
 
 # Append account pointer \acct with AccountMeta flags \writable and \signer
-# (immediates, 0 or 1). \acct is any register but \t0 and \t1. Clobbers \t0
-# and \t1.
-.macro STD_CPI_PUSH acct, writable, signer, t0, t1
+# (immediates, 0 or 1). \acct is any register but \t0. Clobbers \t0.
+.macro STD_CPI_PUSH acct, writable, signer, t0
   .equ STD_CPI_FLAGS, \signer * 256
   .equ STD_CPI_FLAGS, STD_CPI_FLAGS + \writable
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
   stxdw [r10 + STD_CPI_META_AT + 0], \t0
   sth [r10 + STD_CPI_META_AT + 8], STD_CPI_FLAGS
-  STD_CPI_INFO r10, STD_CPI_INFO_AT, \acct, \t0, \t1
+  STD_CPI_INFO r10, STD_CPI_INFO_AT, \acct, \t0
   .equ STD_CPI_META_AT, STD_CPI_META_AT + CPI_META_SIZE
   .equ STD_CPI_INFO_AT, STD_CPI_INFO_AT + CPI_INFO_SIZE
   .equ STD_CPI_N, STD_CPI_N + 1
@@ -291,8 +290,8 @@ std_sys_create_account_call_\@:
 
   mov64 r2, r10
   sub64 r2, STD_STS_INFOS
-  STD_CPI_INFO r2, 0,  \from, r3, r4
-  STD_CPI_INFO r2, 56, \to,   r3, r4
+  STD_CPI_INFO r2, 0,  \from, r3
+  STD_CPI_INFO r2, 56, \to,   r3
 
   mov64 r4, 0
   mov64 r5, \nseeds
@@ -338,7 +337,7 @@ std_sys_transfer_signed_call_\@:
 
   mov64 r2, r10
   sub64 r2, STD_SAL_INFOS
-  STD_CPI_INFO r2, 0, \acct, r3, r4
+  STD_CPI_INFO r2, 0, \acct, r3
 
   mov64 r4, 0
   mov64 r5, \nseeds
@@ -388,7 +387,7 @@ std_sys_allocate_call_\@:
 
   mov64 r2, r10
   sub64 r2, STD_SAS_INFOS
-  STD_CPI_INFO r2, 0, \acct, r3, r4
+  STD_CPI_INFO r2, 0, \acct, r3
 
   mov64 r4, 0
   mov64 r5, \nseeds

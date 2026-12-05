@@ -535,10 +535,10 @@ mod tests {
     fn std_library_resolves() {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
-            ".macro STD_ACCT_NEXT ",
+            ".macro STD_ACCTS_LOAD ",
             ".macro STD_PROGRAM_ID ",
             ".macro STD_REQUIRE_SIGNER ",
-            ".macro STD_REQUIRE_NOT_DUP ",
+            ".macro STD_IS_OWNED_BY ",
             ".macro STD_SYS_TRANSFER ",
             ".macro STD_SYS_TRANSFER_SIGNED ",
             ".macro STD_SYS_CREATE_ACCOUNT ",
@@ -589,8 +589,8 @@ mod tests {
             ".equ STD_CPI_FRAME,",
             ".equ CPI_META_SIZE,",
             ".equ INPUT_NUM_ACCOUNTS,",
-            ".macro STD_ACCT_NTH ",
-            ".macro STD_IX_DATA ",
+            ".macro STD_ACCT_TABLE ",
+            ".macro STD_ACCTS_LOAD ",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
         }
@@ -623,7 +623,7 @@ mod tests {
             ".macro STD_PDA_FIND ",
             ".macro STD_REQUIRE_SIGNER ",
             ".macro STD_REQUIRE_MEM32 ",
-            ".macro STD_ACCT_NEXT ",
+            ".macro STD_ACCTS_LOAD ",
             ".equ STD_PDA_BUMP,",
             ".equ STD_PDA_SEEDS,",
         ] {
@@ -644,7 +644,6 @@ mod tests {
                 "DISPATCH8_BEGIN".to_string(),
                 "DISPATCH8_CASE".to_string(),
                 "DISPATCH8_END".to_string(),
-                "DISPATCH_WITH_R2".to_string(),
                 "STD_SWITCH".to_string(),
             ])
         );

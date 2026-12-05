@@ -4,7 +4,7 @@
 #   [1..1+2*n] (u8 is_writable, u8 is_signer) per account
 #   [rest]     raw instruction data bytes
 
-.use std.input : INPUT_NUM_ACCOUNTS, ACCT_IS_WRITABLE, ACCT_IS_SIGNER, STD_ACCT_FIRST, STD_ACCT_NEXT, STD_IX_DATA_LEN
+.use std.input : INPUT_NUM_ACCOUNTS, ACCT_IS_WRITABLE, ACCT_IS_SIGNER, STD_ACCT_TABLE, STD_IX_DATA_LEN
 .use std.stack : STD_STACK_ALLOC
 .use std.mem : STD_MEMCPY
 .use std.return_data : STD_SET_RETURN_DATA
@@ -23,17 +23,18 @@ entrypoint:
   stxb [r6 + 0], r3
   mov64 r7, 1
 
-  STD_ACCT_FIRST r4, r1
+  STD_ACCT_TABLE r4, r8, r0
 echo_acct_loop:
   jeq r3, 0, echo_accts_done
-  ldxb r5, [r4 + ACCT_IS_WRITABLE]
+  ldxdw r1, [r4 + 0]
+  ldxb r5, [r1 + ACCT_IS_WRITABLE]
   mov64 r0, r6
   add64 r0, r7
   stxb [r0 + 0], r5
-  ldxb r5, [r4 + ACCT_IS_SIGNER]
+  ldxb r5, [r1 + ACCT_IS_SIGNER]
   stxb [r0 + 1], r5
   add64 r7, 2
-  STD_ACCT_NEXT r4, r0
+  add64 r4, 8
   sub64 r3, 1
   ja echo_acct_loop
 

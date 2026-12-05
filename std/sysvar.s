@@ -26,8 +26,7 @@
 .equ CLOCK_SIZE,                  40
 
 # Rent sysvar (24 bytes, #[repr(C)])
-.equ RENT_LAMPORTS_PER_BYTE,      0     # SIMD-0194 name (same offset)
-.equ RENT_LAMPORTS_PER_BYTE_YEAR, 0
+.equ RENT_LAMPORTS_PER_BYTE,      0
 .equ RENT_EXEMPTION_THRESHOLD,    8     # IEEE-754 f64 (1.0 SIMD-0194 / 2.0 legacy)
 .equ RENT_BURN_PERCENT,           16    # u8
 .equ RENT_SIZE,                   24

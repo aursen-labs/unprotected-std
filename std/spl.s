@@ -5,8 +5,8 @@
 # \token_prog), and accept optional PDA signer seeds (\signers, \nsigners —
 # pass 0, 0 when the authority signed the transaction directly).
 #
-# Register budget: STD_CPI_PUSH uses r3 and r4 as scratch, and data encoding
-# runs first, so account pointers and \signers may live in any of r1, r2, r5,
+# Register budget: STD_CPI_PUSH uses r3 as scratch, and data encoding runs
+# first, so account pointers and \signers may live in any of r1, r2, r4, r5,
 # r6-r9, while \amount / \decimals may be in any register or immediate < 2^31.
 # Clobbers r0-r5.
 
@@ -54,9 +54,9 @@
   stb [r10 - STD_CPI_DATA + 0], SPL_IX_TRANSFER
   mov64 r0, \amount
   stxdw [r10 - STD_CPI_DATA + 1], r0
-  STD_CPI_PUSH \src,  1, 0, r3, r4
-  STD_CPI_PUSH \dst,  1, 0, r3, r4
-  STD_CPI_PUSH \auth, 0, 1, r3, r4
+  STD_CPI_PUSH \src,  1, 0, r3
+  STD_CPI_PUSH \dst,  1, 0, r3
+  STD_CPI_PUSH \auth, 0, 1, r3
   STD_CPI_INVOKE \token_prog, \signers, \nsigners
 .endm
 
@@ -69,10 +69,10 @@
   stxdw [r10 - STD_CPI_DATA + 1], r0
   mov64 r0, \decimals
   stxb [r10 - STD_CPI_DATA + 9], r0
-  STD_CPI_PUSH \src,  1, 0, r3, r4
-  STD_CPI_PUSH \mint, 0, 0, r3, r4
-  STD_CPI_PUSH \dst,  1, 0, r3, r4
-  STD_CPI_PUSH \auth, 0, 1, r3, r4
+  STD_CPI_PUSH \src,  1, 0, r3
+  STD_CPI_PUSH \mint, 0, 0, r3
+  STD_CPI_PUSH \dst,  1, 0, r3
+  STD_CPI_PUSH \auth, 0, 1, r3
   STD_CPI_INVOKE \token_prog, \signers, \nsigners
 .endm
 
@@ -83,9 +83,9 @@
   stb [r10 - STD_CPI_DATA + 0], SPL_IX_MINT_TO
   mov64 r0, \amount
   stxdw [r10 - STD_CPI_DATA + 1], r0
-  STD_CPI_PUSH \mint, 1, 0, r3, r4
-  STD_CPI_PUSH \dst,  1, 0, r3, r4
-  STD_CPI_PUSH \auth, 0, 1, r3, r4
+  STD_CPI_PUSH \mint, 1, 0, r3
+  STD_CPI_PUSH \dst,  1, 0, r3
+  STD_CPI_PUSH \auth, 0, 1, r3
   STD_CPI_INVOKE \token_prog, \signers, \nsigners
 .endm
 
@@ -96,9 +96,9 @@
   stb [r10 - STD_CPI_DATA + 0], SPL_IX_BURN
   mov64 r0, \amount
   stxdw [r10 - STD_CPI_DATA + 1], r0
-  STD_CPI_PUSH \acct, 1, 0, r3, r4
-  STD_CPI_PUSH \mint, 1, 0, r3, r4
-  STD_CPI_PUSH \auth, 0, 1, r3, r4
+  STD_CPI_PUSH \acct, 1, 0, r3
+  STD_CPI_PUSH \mint, 1, 0, r3
+  STD_CPI_PUSH \auth, 0, 1, r3
   STD_CPI_INVOKE \token_prog, \signers, \nsigners
 .endm
 
@@ -107,9 +107,9 @@
 .macro STD_SPL_CLOSE_ACCOUNT acct, dst, auth, token_prog, signers, nsigners
   STD_CPI_BEGIN 3, 1
   stb [r10 - STD_CPI_DATA + 0], SPL_IX_CLOSE_ACCOUNT
-  STD_CPI_PUSH \acct, 1, 0, r3, r4
-  STD_CPI_PUSH \dst,  1, 0, r3, r4
-  STD_CPI_PUSH \auth, 0, 1, r3, r4
+  STD_CPI_PUSH \acct, 1, 0, r3
+  STD_CPI_PUSH \dst,  1, 0, r3
+  STD_CPI_PUSH \auth, 0, 1, r3
   STD_CPI_INVOKE \token_prog, \signers, \nsigners
 .endm
 
@@ -119,12 +119,12 @@
 .macro STD_ATA_CREATE payer, ata, owner, mint, sysprog, token_prog, ata_prog
   STD_CPI_BEGIN 6, 1
   stb [r10 - STD_CPI_DATA + 0], ATA_IX_CREATE
-  STD_CPI_PUSH \payer,      1, 1, r3, r4
-  STD_CPI_PUSH \ata,        1, 0, r3, r4
-  STD_CPI_PUSH \owner,      0, 0, r3, r4
-  STD_CPI_PUSH \mint,       0, 0, r3, r4
-  STD_CPI_PUSH \sysprog,    0, 0, r3, r4
-  STD_CPI_PUSH \token_prog, 0, 0, r3, r4
+  STD_CPI_PUSH \payer,      1, 1, r3
+  STD_CPI_PUSH \ata,        1, 0, r3
+  STD_CPI_PUSH \owner,      0, 0, r3
+  STD_CPI_PUSH \mint,       0, 0, r3
+  STD_CPI_PUSH \sysprog,    0, 0, r3
+  STD_CPI_PUSH \token_prog, 0, 0, r3
   STD_CPI_INVOKE \ata_prog, 0, 0
 .endm
 
@@ -134,11 +134,11 @@
 .macro STD_ATA_CREATE_IDEMPOTENT payer, ata, owner, mint, sysprog, token_prog, ata_prog
   STD_CPI_BEGIN 6, 1
   stb [r10 - STD_CPI_DATA + 0], ATA_IX_CREATE_IDEMPOTENT
-  STD_CPI_PUSH \payer,      1, 1, r3, r4
-  STD_CPI_PUSH \ata,        1, 0, r3, r4
-  STD_CPI_PUSH \owner,      0, 0, r3, r4
-  STD_CPI_PUSH \mint,       0, 0, r3, r4
-  STD_CPI_PUSH \sysprog,    0, 0, r3, r4
-  STD_CPI_PUSH \token_prog, 0, 0, r3, r4
+  STD_CPI_PUSH \payer,      1, 1, r3
+  STD_CPI_PUSH \ata,        1, 0, r3
+  STD_CPI_PUSH \owner,      0, 0, r3
+  STD_CPI_PUSH \mint,       0, 0, r3
+  STD_CPI_PUSH \sysprog,    0, 0, r3
+  STD_CPI_PUSH \token_prog, 0, 0, r3
   STD_CPI_INVOKE \ata_prog, 0, 0
 .endm

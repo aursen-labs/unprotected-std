@@ -23,20 +23,12 @@ ix_assert_guards:
   jeq r9, 9, assert_skip_exact_len
   STD_REQUIRE_IX_DATA_LEN r2, 10, STD_ERR_INVALID_INSTRUCTION_DATA
 assert_skip_exact_len:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r0
+  STD_ACCTS_LOAD r3, r6, r7, r8
 
-  STD_REQUIRE_NOT_DUP r6, STD_ERR_INVALID_ARGUMENT
-  STD_REQUIRE_NOT_DUP r7, STD_ERR_INVALID_ARGUMENT
-  STD_REQUIRE_NOT_DUP r8, STD_ERR_INVALID_ARGUMENT
   STD_REQUIRE_KEY_NEQ r6, r7, STD_ERR_INVALID_ARGUMENT, r3
   STD_REQUIRE_SYSTEM_OWNER r7, STD_ERR_ILLEGAL_OWNER, r3
   STD_REQUIRE_SYSTEM_PROGRAM r8, STD_ERR_INCORRECT_PROGRAM_ID, r3
 
-  STD_PROGRAM_ID r5, r2, r0
   STD_REQUIRE_OWNER r6, r5, STD_ERR_ILLEGAL_OWNER, r3
 
   STD_REQUIRE_DATA_LEN_MIN r6, 8, STD_ERR_ACCOUNT_DATA_TOO_SMALL
@@ -82,11 +74,7 @@ ix_ids_dump:
 # 2: std.ids convenience program checks on accounts [0..3]
 # ---------------------------------------------------------------------------
 ix_ids_require:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r0
+  STD_ACCTS_LOAD r3, r6, r7, r8
   STD_REQUIRE_TOKEN_PROGRAM r6, STD_ERR_INCORRECT_PROGRAM_ID, r3
   STD_REQUIRE_TOKEN_2022_PROGRAM r7, STD_ERR_INCORRECT_PROGRAM_ID, r3
   STD_REQUIRE_ATA_PROGRAM r8, STD_ERR_INCORRECT_PROGRAM_ID, r3
@@ -283,7 +271,7 @@ ix_sysvars:
   ldxdw r3, [r10 - SV_CLK + CLOCK_UNIX_TIMESTAMP]
   stxdw [r10 - SV_OUT + 8], r3
   stxdw [r10 - SV_OUT + 16], r8
-  ldxdw r3, [r10 - SV_RENT + RENT_LAMPORTS_PER_BYTE_YEAR]
+  ldxdw r3, [r10 - SV_RENT + RENT_LAMPORTS_PER_BYTE]
   stxdw [r10 - SV_OUT + 24], r3
   ldxdw r3, [r10 - SV_EPOCH + EPOCH_SLOTS_PER_EPOCH]
   stxdw [r10 - SV_OUT + 32], r3
@@ -301,9 +289,7 @@ ix_sysvars:
 # Data: [disc=7, amount:u64] (if self_alias byte at [9] == 1, transfer to self)
 # ---------------------------------------------------------------------------
 ix_lamports_transfer:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
+  STD_ACCTS_LOAD r3, r6, r7
   ldxdw r8, [r2 + 1]
   ldxb r9, [r2 + 9]
   jeq r9, 0, lt_normal
@@ -319,9 +305,7 @@ lt_normal:
 # Data: [disc=8, self_close:u8]
 # ---------------------------------------------------------------------------
 ix_acct_close:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
+  STD_ACCTS_LOAD r3, r6, r7
   ldxb r9, [r2 + 1]
   jeq r9, 0, ac_normal
   mov64 r7, r6
@@ -336,7 +320,8 @@ ac_normal:
 # Data: [disc=9, zero_init:u8, new_len:u64]
 # ---------------------------------------------------------------------------
 ix_acct_realloc:
-  STD_ACCT_FIRST r6, r1
+  STD_ACCT_AT r6, r3, 0
+  STD_ACCT_SNAPSHOT_LEN r6, r3
   ldxb r9, [r2 + 1]
   ldxdw r7, [r2 + 2]
   jne r9, 0, realloc_zero
@@ -355,11 +340,7 @@ realloc_zero:
 # Seeds: "pda", bump
 # ---------------------------------------------------------------------------
 ix_sys_pda_transfer:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r0
+  STD_ACCTS_LOAD r3, r6, r7, r8
 
   ldxb r5, [r2 + 1]
   ldxdw r9, [r2 + 2]
@@ -378,10 +359,8 @@ ix_sys_pda_transfer:
 # Data: [disc=11, bump:u8]
 # ---------------------------------------------------------------------------
 ix_sys_alloc_assign:
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
-  STD_PROGRAM_ID r9, r2, r0
+  mov64 r9, r5
+  STD_ACCTS_LOAD r3, r6, r7
 
   ldxb r5, [r2 + 1]
   STD_PDA_BEGIN r1, r2
@@ -402,12 +381,8 @@ ix_sys_alloc_assign:
 # ---------------------------------------------------------------------------
 ix_cpi_signers:
   STD_STACK_RESET
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r0
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r0
-  STD_PROGRAM_ID r9, r2, r0
+  mov64 r9, r5
+  STD_ACCTS_LOAD r3, r6, r7, r8
 
   ldxb r5, [r2 + 1]
   STD_PDA_BEGIN r1, r2
@@ -419,8 +394,8 @@ ix_cpi_signers:
   STD_CPI_SIGNER_PUSH r1, 2
 
   STD_CPI_BEGIN 2, 52
-  STD_CPI_PUSH r6, 1, 1, r3, r4
-  STD_CPI_PUSH r7, 1, 1, r3, r4
+  STD_CPI_PUSH r6, 1, 1, r3
+  STD_CPI_PUSH r7, 1, 1, r3
   stw [r10 - STD_CPI_DATA + 0], 0
   lddw r3, 2000000
   stxdw [r10 - STD_CPI_DATA + 4], r3
@@ -445,16 +420,7 @@ ix_spl_cpi:
   ldxb r0, [r2 + 1]
   jge r0, 5, spl_ata_setup
 
-  # Load 5 accounts into r6, r7, r8, r9, r5
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r3
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r3
-  mov64 r9, r8
-  STD_ACCT_NEXT r9, r3
-  mov64 r5, r9
-  STD_ACCT_NEXT r5, r3
+  STD_ACCTS_LOAD r3, r6, r7, r8, r9, r5
 
   STD_SWITCH r0, spl_bad, spl_t, spl_tc, spl_mt, spl_burn, spl_close
 
@@ -487,20 +453,7 @@ spl_close:
   ja spl_read_ret
 
 spl_ata_setup:
-  # Load 7 accounts into r6, r7, r8, r9, r5, r2, r1
-  STD_ACCT_FIRST r6, r1
-  mov64 r7, r6
-  STD_ACCT_NEXT r7, r3
-  mov64 r8, r7
-  STD_ACCT_NEXT r8, r3
-  mov64 r9, r8
-  STD_ACCT_NEXT r9, r3
-  mov64 r5, r9
-  STD_ACCT_NEXT r5, r3
-  mov64 r2, r5
-  STD_ACCT_NEXT r2, r3
-  mov64 r1, r2
-  STD_ACCT_NEXT r1, r3
+  STD_ACCTS_LOAD r3, r6, r7, r8, r9, r5, r2, r1
 
   jeq r0, 5, spl_ata_create
   jeq r0, 6, spl_ata_idem
@@ -545,7 +498,7 @@ spl_read_ret:
 ix_log_all:
   STD_STACK_RESET
   STD_STACK_ALLOC LOG_SLICES, 16
-  STD_ACCT_FIRST r6, r1
+  STD_ACCT_AT r6, r3, 0
   mov64 r7, r2
   STD_LOG_STR log_msg
   STD_LOG_SLICE r7, 1

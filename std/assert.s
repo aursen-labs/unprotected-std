@@ -123,23 +123,12 @@ std_is_owned_by_no_\@:
 std_is_owned_by_done_\@:
 .endm
 
-# At least \min accounts in the input buffer. Guard before walking with
-# STD_ACCT_NEXT so a short account list cannot read into instruction data.
-# Clobbers r0.
+# At least \min accounts in the input buffer. Clobbers r0.
 .macro STD_REQUIRE_NUM_ACCOUNTS input, min, err
   ldxdw r0, [\input + INPUT_NUM_ACCOUNTS]
   jge r0, \min, std_require_num_accounts_ok_\@
   STD_FAIL \err
 std_require_num_accounts_ok_\@:
-.endm
-
-# Account record is real (0xff), not an 8-byte duplicate marker. Dereferencing
-# fields on a duplicate reads into the following account. Clobbers r0.
-.macro STD_REQUIRE_NOT_DUP acct, err
-  ldxb r0, [\acct + ACCT_DUP]
-  jeq r0, ACCT_NOT_DUP, std_require_not_dup_ok_\@
-  STD_FAIL \err
-std_require_not_dup_ok_\@:
 .endm
 
 # At least \min bytes of account data. Clobbers r0.
