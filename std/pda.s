@@ -94,11 +94,9 @@
 
 # pid <- pointer to this program's id, from the ix-data pointer \data
 # (first data byte, u64 length at [\data - 8]; the id follows the data).
-# ABIv0/v1 input layout. Clobbers \t0.
+# ABIv0/v1 input layout. Alias for STD_PROGRAM_ID in std.input. Clobbers \t0.
 .macro STD_PDA_PROGRAM_ID pid, data, t0
-  ldxdw \t0, [\data - 8]
-  mov64 \pid, \data
-  add64 \pid, \t0
+  STD_PROGRAM_ID \pid, \data, \t0
 .endm
 
 # Exit \err unless the derived address at [r10 - STD_PDA_ADDR] equals
@@ -117,16 +115,14 @@
 # STD_PDA_PROGRAM_ID leave them) or anywhere outside r0-r5; \acct outside
 # r0-r5; \n an immediate. Treat r0-r5 as clobbered.
 .macro STD_PDA_CHECK seeds, n, prog, acct, err
+  .equ STD_PDA_END, \n * 16
   mov64 r1, \seeds
-  mov64 r3, \prog
-  mov64 r4, r1
-  add64 r4, \n * 16
-  stxdw [r4 + 0], r3
-  stdw [r4 + 8], 32
+  stxdw [r1 + STD_PDA_END + 0], \prog
+  stdw [r1 + STD_PDA_END + 8], 32
   mov64 r2, r10
   sub64 r2, STD_PDA_MARKER
-  stxdw [r4 + 16], r2
-  stdw [r4 + 24], 21
+  stxdw [r1 + STD_PDA_END + 16], r2
+  stdw [r1 + STD_PDA_END + 24], 21
   STD_PDA_STAGE8 r2, 0, 0x446d6172676f7250, r5
   STD_PDA_STAGE8 r2, 8, 0x6441646576697265, r5
   STD_PDA_STAGE8 r2, 16, 0x7373657264, r5

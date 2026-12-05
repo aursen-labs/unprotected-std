@@ -52,3 +52,29 @@
 dispatch_invalid_\@:
   STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
 .endm
+
+# Eight-byte discriminator dispatch (Anchor / Codama style). Verifies at least
+# 8 bytes of instruction data and loads the little-endian u64 discriminator
+# into r4. Follow with one DISPATCH8_CASE per handler and close with
+# DISPATCH8_END. Leaves r2 pointing at the first data byte. Clobbers r4, r5.
+#
+#   DISPATCH8_BEGIN
+#   DISPATCH8_CASE 0x1234567890abcdef, ix_init
+#   DISPATCH8_CASE 0xfedcba0987654321, ix_deposit
+#   DISPATCH8_END
+.macro DISPATCH8_BEGIN
+  ldxdw r4, [r2 - 8]
+  jge r4, 8, dispatch8_len_ok_\@
+  STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
+dispatch8_len_ok_\@:
+  ldxdw r4, [r2 + 0]
+.endm
+
+.macro DISPATCH8_CASE disc, target
+  lddw r5, \disc
+  jeq r4, r5, \target
+.endm
+
+.macro DISPATCH8_END
+  STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
+.endm

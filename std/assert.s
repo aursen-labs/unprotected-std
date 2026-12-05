@@ -97,3 +97,120 @@ std_require_mem_eq32_ok_\@:
 .macro STD_REQUIRE_OWNER acct, expected, err, tmp
   STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \expected, \err, \tmp
 .endm
+
+# At least \min accounts in the input buffer. Guard before walking with
+# STD_ACCT_NEXT so a short account list cannot read into instruction data.
+# Clobbers r0.
+.macro STD_REQUIRE_NUM_ACCOUNTS input, min, err
+  ldxdw r0, [\input + INPUT_NUM_ACCOUNTS]
+  jge r0, \min, std_require_num_accounts_ok_\@
+  STD_FAIL \err
+std_require_num_accounts_ok_\@:
+.endm
+
+# Account record is real (0xff), not an 8-byte duplicate marker. Dereferencing
+# fields on a duplicate reads into the following account. Clobbers r0.
+.macro STD_REQUIRE_NOT_DUP acct, err
+  ldxb r0, [\acct + ACCT_DUP]
+  jeq r0, ACCT_NOT_DUP, std_require_not_dup_ok_\@
+  STD_FAIL \err
+std_require_not_dup_ok_\@:
+.endm
+
+# At least \min bytes of account data. Clobbers r0.
+.macro STD_REQUIRE_DATA_LEN_MIN acct, min, err
+  ldxdw r0, [\acct + ACCT_DATA_LEN]
+  jge r0, \min, std_require_data_len_min_ok_\@
+  STD_FAIL \err
+std_require_data_len_min_ok_\@:
+.endm
+
+# Exactly \len bytes of instruction data (\data points at first data byte).
+# Clobbers r0.
+.macro STD_REQUIRE_IX_DATA_LEN data, len, err
+  ldxdw r0, [\data - 8]
+  jeq r0, \len, std_require_ix_data_len_ok_\@
+  STD_FAIL \err
+std_require_ix_data_len_ok_\@:
+.endm
+
+# At least \min bytes of instruction data (\data points at first data byte).
+# Clobbers r0.
+.macro STD_REQUIRE_IX_DATA_LEN_MIN data, min, err
+  ldxdw r0, [\data - 8]
+  jge r0, \min, std_require_ix_data_len_min_ok_\@
+  STD_FAIL \err
+std_require_ix_data_len_min_ok_\@:
+.endm
+
+# The 32 bytes at [\base + \disp] are all zero. Cheaper than STD_REQUIRE_MEM32
+# with four zero quads (no lddw immediates). \tmp is any register but r0.
+# Clobbers r0 and \tmp.
+.macro STD_REQUIRE_ZERO32 base, disp, err, tmp
+  ldxdw r0, [\base + \disp + 0]
+  ldxdw \tmp, [\base + \disp + 8]
+  or64 r0, \tmp
+  ldxdw \tmp, [\base + \disp + 16]
+  or64 r0, \tmp
+  ldxdw \tmp, [\base + \disp + 24]
+  or64 r0, \tmp
+  jeq r0, 0, std_require_zero32_ok_\@
+  STD_FAIL \err
+std_require_zero32_ok_\@:
+.endm
+
+# \acct is owned by the System Program (all-zero pubkey). Clobbers r0 and \tmp.
+.macro STD_REQUIRE_SYSTEM_OWNER acct, err, tmp
+  STD_REQUIRE_ZERO32 \acct, ACCT_OWNER, \err, \tmp
+.endm
+
+# \acct's key is the System Program (all-zero pubkey). Clobbers r0 and \tmp.
+.macro STD_REQUIRE_SYSTEM_PROGRAM acct, err, tmp
+  STD_REQUIRE_ZERO32 \acct, ACCT_KEY, \err, \tmp
+.endm
+
+# \acct_a.key != \acct_b.key (prevents aliasing / self-transfer bugs).
+# \tmp is any register but r0. Clobbers r0 and \tmp.
+.macro STD_REQUIRE_KEY_NEQ acct_a, acct_b, err, tmp
+  ldxdw r0, [\acct_a + ACCT_KEY + 0]
+  ldxdw \tmp, [\acct_b + ACCT_KEY + 0]
+  jne r0, \tmp, std_require_key_neq_ok_\@
+  ldxdw r0, [\acct_a + ACCT_KEY + 8]
+  ldxdw \tmp, [\acct_b + ACCT_KEY + 8]
+  jne r0, \tmp, std_require_key_neq_ok_\@
+  ldxdw r0, [\acct_a + ACCT_KEY + 16]
+  ldxdw \tmp, [\acct_b + ACCT_KEY + 16]
+  jne r0, \tmp, std_require_key_neq_ok_\@
+  ldxdw r0, [\acct_a + ACCT_KEY + 24]
+  ldxdw \tmp, [\acct_b + ACCT_KEY + 24]
+  jne r0, \tmp, std_require_key_neq_ok_\@
+  STD_FAIL \err
+std_require_key_neq_ok_\@:
+.endm
+
+# First account data byte == \disc (also verifies data_len >= 1). Clobbers r0.
+.macro STD_REQUIRE_DISC1 acct, disc, err
+  ldxdw r0, [\acct + ACCT_DATA_LEN]
+  jge r0, 1, std_require_disc1_len_\@
+  STD_FAIL \err
+std_require_disc1_len_\@:
+  ldxb r0, [\acct + ACCT_DATA + 0]
+  jeq r0, \disc, std_require_disc1_ok_\@
+  STD_FAIL \err
+std_require_disc1_ok_\@:
+.endm
+
+# First 8 account data bytes == u64 immediate \disc (Anchor discriminator;
+# also verifies data_len >= 8). \tmp is any register but r0.
+# Clobbers r0 and \tmp.
+.macro STD_REQUIRE_DISC8 acct, disc, err, tmp
+  ldxdw r0, [\acct + ACCT_DATA_LEN]
+  jge r0, 8, std_require_disc8_len_\@
+  STD_FAIL \err
+std_require_disc8_len_\@:
+  ldxdw r0, [\acct + ACCT_DATA + 0]
+  lddw \tmp, \disc
+  jeq r0, \tmp, std_require_disc8_ok_\@
+  STD_FAIL \err
+std_require_disc8_ok_\@:
+.endm

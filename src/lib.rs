@@ -61,11 +61,21 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.input" => include_str!("../std/input.s"),
         "std.error" => include_str!("../std/error.s"),
         "std.assert" => include_str!("../std/assert.s"),
+        "std.ids" => include_str!("../std/ids.s"),
+        "std.struct" => include_str!("../std/struct.s"),
+        "std.mem" => include_str!("../std/mem.s"),
+        "std.math" => include_str!("../std/math.s"),
+        "std.sysvar" => include_str!("../std/sysvar.s"),
+        "std.account" => include_str!("../std/account.s"),
         "std.cpi" => include_str!("../std/cpi.s"),
+        "std.spl" => include_str!("../std/spl.s"),
         "std.pda" => include_str!("../std/pda.s"),
         "std.dispatch" => include_str!("../std/dispatch.s"),
         "std.str" => include_str!("../std/str.s"),
         "std.stack" => include_str!("../std/stack.s"),
+        "std.log" => include_str!("../std/log.s"),
+        "std.return_data" => include_str!("../std/return_data.s"),
+        "std.hash" => include_str!("../std/hash.s"),
         _ => return None,
     })
 }
@@ -526,12 +536,31 @@ mod tests {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
             ".macro STD_ACCT_NEXT ",
+            ".macro STD_PROGRAM_ID ",
             ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_REQUIRE_NOT_DUP ",
             ".macro STD_SYS_TRANSFER ",
+            ".macro STD_SYS_TRANSFER_SIGNED ",
             ".macro STD_SYS_CREATE_ACCOUNT ",
+            ".macro STD_SYS_ALLOCATE ",
+            ".macro STD_SYS_ASSIGN ",
+            ".macro STD_CPI_SIGNERS_BEGIN ",
             ".macro STD_PDA_CHECK ",
             ".macro DISPATCH ",
+            ".macro DISPATCH8_BEGIN",
             ".equ STD_ERR_INCORRECT_AUTHORITY,",
+            ".equ ID_TOKEN_0,",
+            ".macro STD_STRUCT_BEGIN",
+            ".macro STD_MEMCPY32 ",
+            ".macro STD_MUL_DIV ",
+            ".macro STD_SYSVAR_RENT ",
+            ".macro STD_RENT_MIN_BALANCE ",
+            ".macro STD_ACCT_CLOSE ",
+            ".macro STD_SPL_TRANSFER ",
+            ".macro STD_ATA_CREATE_IDEMPOTENT ",
+            ".macro STD_LOG_STR ",
+            ".macro STD_SET_RETURN_DATA ",
+            ".macro STD_MERKLE_VERIFY_SHA256 ",
         ] {
             assert!(out.contains(name), "missing {name}");
         }
@@ -552,8 +581,7 @@ mod tests {
             "STD_CPI_META",     // called by STD_SYS_TRANSFER
             "STD_SYS_TRANSFER", // named by its body
             "ACCT_KEY",         // reached through std.cpi -> std.input
-            "STD_ACCT_NEXT",
-            "MAX_GROWTH", // reached through STD_ACCT_NEXT
+            "MAX_GROWTH",       // reached through STD_CPI_INFO
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
@@ -603,16 +631,21 @@ mod tests {
         }
     }
 
-    /// Dispatch exposes two variadic operations, DISPATCH and STD_SWITCH.
-    /// Selecting DISPATCH pulls in the standard InvalidInstructionData
-    /// failure path but not the switch, and no input walk: the instruction
-    /// data pointer comes from r2 (SIMD-0321).
+    /// Dispatch exposes variadic 1-byte DISPATCH, STD_SWITCH, and 8-byte
+    /// DISPATCH8_*. Selecting DISPATCH pulls in the standard
+    /// InvalidInstructionData failure path and nothing else.
     #[test]
     fn dispatch_is_a_single_one_byte_operation() {
         let source = builtin("std.dispatch").unwrap();
         assert_eq!(
             exports(source),
-            BTreeSet::from(["DISPATCH".to_string(), "STD_SWITCH".to_string()])
+            BTreeSet::from([
+                "DISPATCH".to_string(),
+                "DISPATCH8_BEGIN".to_string(),
+                "DISPATCH8_CASE".to_string(),
+                "DISPATCH8_END".to_string(),
+                "STD_SWITCH".to_string(),
+            ])
         );
         assert!(source.contains("instructions:vararg"), "{source}");
         assert!(source.contains("targets:vararg"), "{source}");
@@ -625,6 +658,7 @@ mod tests {
         )
         .unwrap();
         assert!(!out.contains(".macro STD_SWITCH "), "{out}");
+        assert!(!out.contains(".macro DISPATCH8_BEGIN"), "{out}");
         for name in [
             ".macro DISPATCH ",
             ".macro STD_FAIL ",
@@ -640,6 +674,52 @@ mod tests {
         ] {
             assert!(!out.contains(old), "kept old dispatch API {old}\n{out}");
         }
+    }
+
+    #[test]
+    fn new_modules_prune_selectively() {
+        let out = expand(
+            ".use std.math : STD_CHECKED_ADD\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_CHECKED_ADD "), "{out}");
+        assert!(out.contains(".macro STD_FAIL "), "{out}");
+        assert!(!out.contains(".macro STD_MUL_DIV "), "{out}");
+
+        let out = expand(
+            ".use std.spl : STD_SPL_TRANSFER\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_SPL_TRANSFER "), "{out}");
+        assert!(out.contains(".macro STD_CPI_BEGIN "), "{out}");
+        assert!(out.contains(".equ SPL_IX_TRANSFER,"), "{out}");
+        assert!(!out.contains(".macro STD_ATA_CREATE "), "{out}");
+
+        let out = expand(
+            ".use std.hash : STD_MERKLE_VERIFY_SHA256\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_MERKLE_VERIFY_SHA256 "), "{out}");
+        assert!(out.contains(".macro STD_MEMCPY32 "), "{out}");
+        assert!(out.contains(".macro STD_REQUIRE_MEM_EQ32 "), "{out}");
+        assert!(!out.contains(".macro STD_BLAKE3 "), "{out}");
+
+        let out = expand(
+            ".use std.sysvar : STD_SYSVAR_RENT, STD_RENT_MIN_BALANCE\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_SYSVAR_RENT "), "{out}");
+        assert!(out.contains(".macro STD_RENT_MIN_BALANCE "), "{out}");
+        assert!(out.contains(".equ RENT_STORAGE_OVERHEAD,"), "{out}");
+        assert!(!out.contains(".macro STD_SYSVAR_CLOCK "), "{out}");
     }
 
     #[test]
@@ -681,7 +761,7 @@ mod tests {
         for name in [
             ".macro STD_STACK_ALLOC ",
             ".macro STD_CPI_INFO ",
-            ".macro STD_ACCT_NEXT ",
+            ".equ MAX_GROWTH,",
             ".equ CPI_INFO_SIZE,",
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");

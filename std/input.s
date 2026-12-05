@@ -35,19 +35,20 @@
 .endm
 
 # ptr <- next account. Stride is 0x58 + align8(data_len + MAX_GROWTH) + 8 for a
-# real account, 8 for a duplicate. Clobbers \tmp.
+# real account, 8 for a duplicate. Real-account path falls through without a
+# closing jump; aligns via `and64 \tmp, -8` (sign-extended 0xfffffffffffffff8).
+# Clobbers \tmp.
 .macro STD_ACCT_NEXT ptr, tmp
   ldxb \tmp, [\ptr + ACCT_DUP]
-  jne \tmp, ACCT_NOT_DUP, std_acct_next_dup_\@
+  jeq \tmp, ACCT_NOT_DUP, std_acct_next_real_\@
+  add64 \ptr, ACCT_DUP_SIZE
+  ja std_acct_next_done_\@
+std_acct_next_real_\@:
   ldxdw \tmp, [\ptr + ACCT_DATA_LEN]
   add64 \tmp, MAX_GROWTH + 7
-  rsh64 \tmp, 3                         # align up to 8
-  lsh64 \tmp, 3
-  add64 \ptr, ACCT_DATA + 8             # fixed fields + rent_epoch
+  and64 \tmp, -8
+  add64 \ptr, ACCT_DATA + 8
   add64 \ptr, \tmp
-  ja std_acct_next_done_\@
-std_acct_next_dup_\@:
-  add64 \ptr, ACCT_DUP_SIZE
 std_acct_next_done_\@:
 .endm
 
@@ -67,4 +68,19 @@ std_acct_nth_done_\@:
 .macro STD_IX_DATA ptr, input, count, tmp
   ldxdw \count, [\input + INPUT_NUM_ACCOUNTS]
   STD_ACCT_NTH \ptr, \input, \count, \tmp
+.endm
+
+# dst <- u64 length of instruction data, given \data pointing at the first
+# data byte (r2 at entrypoint under SIMD-0321, or STD_IX_DATA + 8).
+.macro STD_IX_DATA_LEN dst, data
+  ldxdw \dst, [\data - 8]
+.endm
+
+# pid <- pointer to this program's 32-byte id, from the ix-data pointer \data
+# (first data byte; u64 length at [\data - 8], program id follows the data).
+# ABIv0/v1 input layout. Clobbers \t0.
+.macro STD_PROGRAM_ID pid, data, t0
+  ldxdw \t0, [\data - 8]
+  mov64 \pid, \data
+  add64 \pid, \t0
 .endm
