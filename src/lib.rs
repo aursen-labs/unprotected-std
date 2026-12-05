@@ -581,7 +581,7 @@ mod tests {
             "STD_CPI_META",     // called by STD_SYS_TRANSFER
             "STD_SYS_TRANSFER", // named by its body
             "ACCT_KEY",         // reached through std.cpi -> std.input
-            "MAX_GROWTH",       // reached through STD_CPI_INFO
+            "ACCT_DATA_LEN",    // reached through STD_CPI_INFO
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
@@ -644,6 +644,7 @@ mod tests {
                 "DISPATCH8_BEGIN".to_string(),
                 "DISPATCH8_CASE".to_string(),
                 "DISPATCH8_END".to_string(),
+                "DISPATCH_WITH_R2".to_string(),
                 "STD_SWITCH".to_string(),
             ])
         );
@@ -761,7 +762,7 @@ mod tests {
         for name in [
             ".macro STD_STACK_ALLOC ",
             ".macro STD_CPI_INFO ",
-            ".equ MAX_GROWTH,",
+            ".equ ACCT_DATA_LEN,",
             ".equ CPI_INFO_SIZE,",
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");

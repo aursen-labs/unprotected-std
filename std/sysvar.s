@@ -11,6 +11,7 @@
 #   STD_SYSVAR_RENT MY_RENT
 #   STD_RENT_MIN_BALANCE r6, 41, MY_RENT, STD_ERR_ARITHMETIC_OVERFLOW
 
+.use std.input : ACCT_DATA, ACCT_DATA_LEN
 .use std.stack : STD_STACK_ALLOC
 .use std.error : STD_ERR_UNSUPPORTED_SYSVAR
 .use std.assert : STD_FAIL
@@ -252,4 +253,37 @@ std_rent_mb_ls2_\@:
   STD_FAIL \err
 std_rent_mb_done_\@:
   mov64 \dst, r0
+.endm
+
+# Instructions sysvar (Sysvar1nstructions1111111111111111111111111) helpers.
+# Layout in account data (all integers little-endian):
+#   [0..2)            u16 num_instructions
+#   [2..2+2*n)        u16 byte offsets to each serialized instruction
+#   [data_len-2..len) u16 current_instruction_index
+
+# dst <- u16 number of instructions in the transaction from Instructions sysvar
+# account pointer \acct.
+.macro STD_IX_SYSVAR_COUNT dst, acct
+  ldxh \dst, [\acct + ACCT_DATA + 0]
+.endm
+
+# dst <- u16 current instruction index from Instructions sysvar account pointer
+# \acct. Clobbers \tmp.
+.macro STD_IX_SYSVAR_CURRENT_INDEX dst, acct, tmp
+  ldxdw \tmp, [\acct + ACCT_DATA_LEN]
+  add64 \tmp, \acct
+  ldxh \dst, [\tmp + ACCT_DATA - 2]
+.endm
+
+# dst <- pointer to the serialized instruction at \idx (register or immediate)
+# inside Instructions sysvar account pointer \acct. Reads the little-endian
+# u16 offset table at [ACCT_DATA + 2 + 2*idx] (Pinocchio v0.12 PR #435).
+# \dst and \tmp must be distinct registers and not alias \acct. Clobbers \tmp.
+.macro STD_IX_SYSVAR_AT dst, acct, idx, tmp
+  mov64 \tmp, \idx
+  lsh64 \tmp, 1
+  add64 \tmp, \acct
+  ldxh \dst, [\tmp + ACCT_DATA + 2]
+  add64 \dst, \acct
+  add64 \dst, ACCT_DATA
 .endm

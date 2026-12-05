@@ -78,3 +78,32 @@ dispatch8_len_ok_\@:
 .macro DISPATCH8_END
   STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
 .endm
+
+# O(1) SIMD-0321 + SIMD-0449 entrypoint dispatch (Pinocchio v0.12
+# `entrypoint_with_r2` pattern): derives program_id -> \pid and the direct
+# account-pointer table -> \tbl from r2 in constant 6 CU before routing on the
+# 1-byte discriminator in [r2 + 0]. Pass callee-saved registers for \pid and
+# \tbl (e.g. r8, r9). Leaves r2 at the first data byte. Clobbers r4.
+#
+#   entrypoint:
+#     DISPATCH_WITH_R2 r8, r9, ix_init, ix_deposit
+.macro DISPATCH_WITH_R2 pid, tbl, instruction1, instructions:vararg
+  ldxdw r4, [r2 - 8]
+  jeq r4, 0, dispatch_r2_invalid_\@
+  mov64 \pid, r2
+  add64 \pid, r4
+  mov64 \tbl, \pid
+  add64 \tbl, 39
+  and64 \tbl, -8
+  ldxb r4, [r2 + 0]
+
+  jeq r4, 0, \instruction1
+  .equ DISPATCH_R2_IX, 1
+  .irp instruction, \instructions
+    jeq r4, DISPATCH_R2_IX, \instruction
+    .equ DISPATCH_R2_IX, DISPATCH_R2_IX + 1
+  .endr
+
+dispatch_r2_invalid_\@:
+  STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
+.endm

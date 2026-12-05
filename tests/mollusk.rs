@@ -1320,3 +1320,234 @@ fn stdlib_hash_and_merkle_verify() {
         ProgramResult::Failure(_)
     ));
 }
+
+fn build_r2_entry_fixture() -> Option<&'static [u8]> {
+    static ELF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture = root.join("tests/mollusk");
+        build_program(
+            "r2-entry",
+            &fixture.join("charybdis.toml"),
+            &fixture.join("src/r2_entry/r2_entry.s"),
+        )
+    })
+    .as_deref()
+}
+
+#[test]
+fn pinocchio_v012_simd0449_entrypoint_and_macros() {
+    let Some(elf) = build_r2_entry_fixture() else {
+        return;
+    };
+    let mollusk = mollusk(elf);
+
+    // 1. O(1) SIMD-0449 account access across 16 accounts (including a duplicate!)
+    //    compared directly against linear walk STD_ACCT_NTH.
+    let keys: Vec<Pubkey> = (60u8..75u8)
+        .map(|b| Pubkey::new_from_array([b; 32]))
+        .collect();
+    let mut metas: Vec<AccountMeta> = keys
+        .iter()
+        .map(|k| AccountMeta::new_readonly(*k, false))
+        .collect();
+    // Position 15 duplicates account 3 — SIMD-0449 resolves it directly to acct[3]!
+    metas.push(AccountMeta::new_readonly(keys[3], false));
+
+    let accts: Vec<(Pubkey, Account)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            (
+                *k,
+                Account {
+                    lamports: 1_000,
+                    data: vec![i as u8; 16 + i * 3],
+                    owner: system_program::ID,
+                    ..Account::default()
+                },
+            )
+        })
+        .collect();
+
+    // Direct O(1) lookup of account 14 (unique) and account 15 (duplicate of 3)
+    for (idx, want_key) in [(14u8, keys[14]), (15u8, keys[3])] {
+        let direct = mollusk.process_instruction(
+            &Instruction {
+                program_id: PROGRAM_ID,
+                accounts: metas.clone(),
+                data: vec![0, idx],
+            },
+            &accts,
+        );
+        assert_eq!(
+            direct.program_result,
+            ProgramResult::Success,
+            "direct idx {idx}: {:?}",
+            direct.raw_result
+        );
+        assert_eq!(&direct.return_data[0..32], PROGRAM_ID.as_ref());
+        assert_eq!(&direct.return_data[32..64], keys[0].as_ref());
+        assert_eq!(&direct.return_data[64..96], want_key.as_ref());
+
+        if idx == 14 {
+            let walked = mollusk.process_instruction(
+                &Instruction {
+                    program_id: PROGRAM_ID,
+                    accounts: metas.clone(),
+                    data: vec![1, idx],
+                },
+                &accts,
+            );
+            assert_eq!(walked.program_result, ProgramResult::Success);
+            assert_eq!(direct.return_data, walked.return_data);
+            eprintln!(
+                "16-account lookup CU: SIMD-0449 direct {} vs linear walk {}",
+                direct.compute_units_consumed, walked.compute_units_consumed
+            );
+            assert!(
+                direct.compute_units_consumed < walked.compute_units_consumed,
+                "SIMD-0449 direct lookup must beat linear walk"
+            );
+        }
+    }
+
+    // 2. Pinocchio v0.12 original_data_len snapshot + multi-realloc guard:
+    //    start with 100 bytes; two reallocs to 5100 then 10340 (== 100 + 10240) pass;
+    //    two reallocs to 6100 then 12100 (> 100 + 10240) fail on the second realloc!
+    let r_key = Pubkey::new_from_array([80u8; 32]);
+    let pad_keys: Vec<Pubkey> = (81u8..86u8)
+        .map(|b| Pubkey::new_from_array([b; 32]))
+        .collect();
+    let mut r_metas = vec![AccountMeta::new(r_key, false)];
+    let mut r_accts = vec![(
+        r_key,
+        Account {
+            lamports: 100_000_000,
+            data: vec![0x5a; 100],
+            owner: PROGRAM_ID,
+            ..Account::default()
+        },
+    )];
+    // Include 5 extra accounts so STD_ACCT_SNAPSHOT_ALL exercises both the 4x loop and tail
+    for k in &pad_keys {
+        r_metas.push(AccountMeta::new_readonly(*k, false));
+        r_accts.push((*k, wallet(1_000)));
+    }
+
+    let mut ok_data = vec![2u8];
+    ok_data.extend_from_slice(&5_100u64.to_le_bytes());
+    ok_data.extend_from_slice(&10_340u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: r_metas.clone(),
+            data: ok_data,
+        },
+        &r_accts,
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Success,
+        "{:?}",
+        res.raw_result
+    );
+    let resized = res.get_account(&r_key).unwrap();
+    assert_eq!(resized.data.len(), 10_340);
+    assert_eq!(&resized.data[..100], &[0x5a; 100]);
+    assert!(resized.data[100..].iter().all(|&b| b == 0));
+
+    let mut bad_data = vec![2u8];
+    bad_data.extend_from_slice(&6_100u64.to_le_bytes());
+    bad_data.extend_from_slice(&12_100u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: r_metas,
+            data: bad_data,
+        },
+        &r_accts,
+    );
+    assert!(
+        matches!(res.program_result, ProgramResult::Failure(_)),
+        "multi-realloc beyond orig + MAX_GROWTH must fail"
+    );
+
+    // 3. STD_IS_OWNED_BY before and after STD_ACCT_CLOSE (no stale owner reference)
+    let dest = Pubkey::new_from_array([89u8; 32]);
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(r_key, false),
+                AccountMeta::new(dest, false),
+            ],
+            data: vec![3],
+        },
+        &[
+            (
+                r_key,
+                Account {
+                    lamports: 1_000_000,
+                    data: vec![1, 2, 3, 4],
+                    owner: PROGRAM_ID,
+                    ..Account::default()
+                },
+            ),
+            (dest, wallet(500)),
+        ],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Success,
+        "{:?}",
+        res.raw_result
+    );
+    assert_eq!(res.return_data, vec![1, 0, 1, 0]);
+
+    // 4. Instructions sysvar LE introspection (STD_IX_SYSVAR_COUNT / CURRENT_INDEX / AT)
+    let ixs_key = Pubkey::new_from_array([90u8; 32]);
+    // 2 instructions: offsets at [2..4]=6 and [4..6]=10; payloads u32 at 6 and 10; current=1 at [14..16]
+    let mut ixs_data = Vec::new();
+    ixs_data.extend_from_slice(&2u16.to_le_bytes()); // num_instructions = 2
+    ixs_data.extend_from_slice(&6u16.to_le_bytes()); // offset[0] = 6
+    ixs_data.extend_from_slice(&10u16.to_le_bytes()); // offset[1] = 10
+    ixs_data.extend_from_slice(&0x11223344u32.to_le_bytes()); // ix[0] bytes
+    ixs_data.extend_from_slice(&0x55667788u32.to_le_bytes()); // ix[1] bytes
+    ixs_data.extend_from_slice(&1u16.to_le_bytes()); // current_index = 1
+
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![AccountMeta::new_readonly(ixs_key, false)],
+            data: vec![4, 1],
+        },
+        &[(
+            ixs_key,
+            Account {
+                lamports: 1,
+                data: ixs_data,
+                owner: system_program::ID,
+                ..Account::default()
+            },
+        )],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Success,
+        "{:?}",
+        res.raw_result
+    );
+    assert_eq!(
+        u16::from_le_bytes(res.return_data[0..2].try_into().unwrap()),
+        2
+    );
+    assert_eq!(
+        u16::from_le_bytes(res.return_data[2..4].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes(res.return_data[4..8].try_into().unwrap()),
+        0x55667788
+    );
+}

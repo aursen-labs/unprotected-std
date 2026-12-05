@@ -34,10 +34,11 @@
 .endm
 
 # One AccountInfo at [\dst + \off]. Chains field pointers in ascending offset
-# order, packs is_signer+is_writable into one 16-bit load/store, and computes
-# rent_epoch directly from the already-loaded data_len (no duplicate check or
-# redundant data_len load). Only uses \t0 (\t1 kept in signature for
-# compatibility). Clobbers \t0.
+# order and writes only the five fields sol_invoke_signed_c reads (key,
+# lamports, data_len, data, owner), zeroing bytes 48..55 in one store so
+# is_signer/is_writable/executable hold valid bool values (0) even on a reused
+# stack frame (privileges come from AccountMeta). Safe even after realloc.
+# Only uses \t0 (\t1 kept in signature for compatibility). Clobbers \t0.
 .macro STD_CPI_INFO dst, off, acct, t0, t1
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
@@ -48,19 +49,9 @@
   stxdw [\dst + \off + 8], \t0
   add64 \t0, ACCT_DATA - ACCT_LAMPORTS
   stxdw [\dst + \off + 24], \t0
-
   ldxdw \t0, [\acct + ACCT_DATA_LEN]
   stxdw [\dst + \off + 16], \t0
-  add64 \t0, MAX_GROWTH + 7
-  and64 \t0, -8
-  add64 \t0, \acct
-  ldxdw \t0, [\t0 + ACCT_DATA]
-  stxdw [\dst + \off + 40], \t0
-
-  ldxh \t0, [\acct + ACCT_IS_SIGNER]
-  stxh [\dst + \off + 48], \t0
-  ldxb \t0, [\acct + ACCT_IS_EXECUTABLE]
-  stxb [\dst + \off + 50], \t0
+  stdw [\dst + \off + 48], 0
 .endm
 
 # One Instruction at [\dst + \off]. \prog is the *account pointer* of the

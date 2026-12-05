@@ -98,6 +98,31 @@ std_require_mem_eq32_ok_\@:
   STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \expected, \err, \tmp
 .endm
 
+# Non-failing owner check (Pinocchio v0.12 AccountView::owned_by pattern):
+# compares \acct.owner in place without copying or holding a reference across
+# assign/close. Sets \dst = 1 if equal, 0 otherwise.
+# \dst and \tmp must be distinct registers and neither may alias \acct or
+# \expected. Clobbers \dst and \tmp.
+.macro STD_IS_OWNED_BY dst, acct, expected, tmp
+  ldxdw \dst, [\acct + ACCT_OWNER + 0]
+  ldxdw \tmp, [\expected + 0]
+  jne \dst, \tmp, std_is_owned_by_no_\@
+  ldxdw \dst, [\acct + ACCT_OWNER + 8]
+  ldxdw \tmp, [\expected + 8]
+  jne \dst, \tmp, std_is_owned_by_no_\@
+  ldxdw \dst, [\acct + ACCT_OWNER + 16]
+  ldxdw \tmp, [\expected + 16]
+  jne \dst, \tmp, std_is_owned_by_no_\@
+  ldxdw \dst, [\acct + ACCT_OWNER + 24]
+  ldxdw \tmp, [\expected + 24]
+  jne \dst, \tmp, std_is_owned_by_no_\@
+  mov64 \dst, 1
+  ja std_is_owned_by_done_\@
+std_is_owned_by_no_\@:
+  mov64 \dst, 0
+std_is_owned_by_done_\@:
+.endm
+
 # At least \min accounts in the input buffer. Guard before walking with
 # STD_ACCT_NEXT so a short account list cannot read into instruction data.
 # Clobbers r0.
