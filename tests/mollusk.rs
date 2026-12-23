@@ -2334,4 +2334,34 @@ fn compile_time_guards_and_cli_behavior() {
         "unexpected stderr: {stderr}"
     );
     let _ = fs::remove_dir_all(&dir);
+
+    // 4. `.use` expands into `_charybdis_prelude.inc` keeping 1-to-1 line numbers
+    let dir = env::temp_dir().join(format!("charybdis-prelude-lines-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/prog_p")).unwrap();
+    let src = "# line 1\n.use std.input : ACCT_KEY\n.use std.assert : STD_REQUIRE_EQ, STD_REQUIRE_NE\n\n.globl entrypoint\nentrypoint:\n  mov64 r0, 1\n  STD_REQUIRE_EQ r0, 1, STD_ERR_INVALID_ARGUMENT\n  STD_REQUIRE_NE r0, 0, STD_ERR_INVALID_ARGUMENT\n  mov64 r0, 0\n  exit\n";
+    fs::write(dir.join("src/prog_p/prog_p.s"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let work_prog = dir
+        .join(".charybdis")
+        .join(dir.file_name().unwrap())
+        .join("src/prog_p");
+    assert!(work_prog.join("_charybdis_prelude.inc").is_file());
+    let emitted = fs::read_to_string(work_prog.join("prog_p.s")).unwrap();
+    assert_eq!(emitted.lines().count(), src.lines().count(), "{emitted}");
+    assert_eq!(
+        emitted.lines().nth(5),
+        Some("entrypoint:"),
+        "entrypoint must stay on line 6: {emitted}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

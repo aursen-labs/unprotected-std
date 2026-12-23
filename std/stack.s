@@ -32,8 +32,8 @@
 
 # name <- a fresh \size-byte slot. \size is an assembly-time constant.
 # Fails assembly if the allocation would exceed the 4096-byte stack frame.
-# One operator per .equ: sbpf evaluates a parenthesized expression to 0 and
-# chains right to left without precedence (`3 * 16 + 7` is 69), silently.
+# Kept to one operator per .equ for compatibility with sbpf < 0.3.4 (which
+# lacked operator precedence and parentheses; sbpf >= 0.3.4 evaluates both).
 .macro STD_STACK_ALLOC name, size
   .equ STD_STACK_SIZE, \size
   .equ STD_STACK_SIZE, STD_STACK_SIZE + 7

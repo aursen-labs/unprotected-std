@@ -9,7 +9,7 @@
 //! only thing that knows how to assemble, deploy and test.
 
 use {
-    charybdis::{Result, expand, modules, parse_config, parse_value},
+    charybdis::{Result, expand_with_prelude, modules, parse_config, parse_value},
     std::{
         collections::BTreeMap,
         env, fs,
@@ -21,6 +21,10 @@ use {
 /// Where expanded sources go. Mirrors the project's `src/` layout, because
 /// that is the layout `sbpf build` walks.
 const WORK: &str = ".charybdis";
+
+/// Generated per-program prelude containing config defines and expanded `.use`
+/// modules. Using `.inc` keeps `sbpf build` from treating it as a program.
+const PRELUDE: &str = "_charybdis_prelude.inc";
 
 /// Applied when `charybdis.toml` is silent.
 const DEFAULTS: [(&str, i64); 2] = [("SBPF_VERSION", 3), ("ABI", 1)];
@@ -100,14 +104,19 @@ fn build(args: &[String]) -> Result<bool> {
         }
         let source = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
         let load = modules(vec![dir.clone(), PathBuf::from(".")]);
-        let expanded = expand(&source, &load, &defines)?;
+        let expanded = expand_with_prelude(&source, PRELUDE, &load, &defines)?;
 
         let out_dir = work.join(&dir);
         fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         // Copy sibling files (e.g. `.include` targets) before writing the expanded entrypoint.
         copy_siblings(&dir, &out_dir, &input)?;
+        if !expanded.prelude.is_empty() {
+            let prelude = out_dir.join(PRELUDE);
+            fs::write(&prelude, expanded.prelude)
+                .map_err(|e| format!("{}: {e}", prelude.display()))?;
+        }
         let output = out_dir.join(format!("{name}.s"));
-        fs::write(&output, expanded).map_err(|e| format!("{}: {e}", output.display()))?;
+        fs::write(&output, expanded.source).map_err(|e| format!("{}: {e}", output.display()))?;
         count += 1;
     }
 
