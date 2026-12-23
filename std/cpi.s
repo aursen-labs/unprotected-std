@@ -106,18 +106,13 @@
 
 # System program CreateAccount: \payer funds \new with \lamports and \space
 # bytes, owned by the 32 bytes at \ownerp. \payer, \new, \sysprog, \ownerp
-# are pointers in r6-r9. \lamports and \space are registers outside r0-r5,
-# or immediates below 2^31 (mov64 sign-extends a 32-bit immediate). \seeds
-# is the seed array that signs for \new as a PDA — any register, consumed
-# first — and \nseeds its entry count, an immediate; \nseeds = 0 means \new
-# signed the transaction itself and \seeds is ignored. Build the array with
-# std.pda: the one STD_PDA_FIND derived from, plus the bump seed appended —
-# the pda frame survives this CPI by design.
+# live in r6-r9. \lamports and \space may be registers outside r1, r3-r5 (so
+# r0 and r2 work for runtime values when r6-r9 hold the 4 pointers), or
+# immediates below 2^31. \seeds is the seed array that signs for \new as a PDA
+# (any register or immediate 0 when unsigned, consumed first) and \nseeds its
+# entry count (immediate; 0 means \new signed the transaction itself).
 #
-# The new account must sign CreateAccount whichever way it signs, so its
-# AccountMeta is marked signer here rather than copied from the input record
-# (a PDA is never a transaction signer). Uses the std.cpi frame and clobbers
-# r0-r5.
+# Uses the std.cpi frame and clobbers r0-r5.
 .equ STD_SYS_CREATE_ACCOUNT, 0
 .equ STD_SCA_METAS,  32
 .equ STD_SCA_IX,     72
@@ -126,8 +121,10 @@
 .equ STD_SCA_INFOS,  256
 
 .macro STD_SYS_CREATE_ACCOUNT payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
-  # signer entry {seed array, count} first, while \seeds is still live
-  stxdw [r10 - STD_SCA_SIGNER + 0], \seeds
+  # signer entry {seed array, count} first, while \seeds is still live;
+  # move via r3 so immediate 0 works for unsigned calls.
+  mov64 r3, \seeds
+  stxdw [r10 - STD_SCA_SIGNER + 0], r3
   stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
 
   mov64 r4, r10
@@ -189,16 +186,13 @@ std_sys_create_account_call_\@:
 # record, so a PDA signer is pushed with signer = 1. The runtime still refuses
 # any privilege the caller does not hold.
 #
-# STD_CPI_BEGIN allocates the AccountMeta, AccountInfo, Instruction and data
-# regions with std.stack, so they never overlap std's frame or the program's
-# other slots, and the std.pda seed array survives. Write the instruction
-# data at [r10 - STD_CPI_DATA + k]. \n and \dlen are literals or single
-# symbols (see the evaluator note in std/stack.s).
-#
-# ponytail: no check that the pushes match \n — more pushes than \n
-# overwrite the next region. The count passed to the runtime is the push
-# count. Checks wait for .if over symbols.
+# STD_CPI_BEGIN allocates AccountMeta, AccountInfo, Instruction and data
+# regions with std.stack, and STD_CPI_INVOKE restores STD_STACK_TOP so
+# sequential CPIs reuse the same stack bytes automatically. Exceeding \n
+# pushes fails assembly at build time.
 .macro STD_CPI_BEGIN n, dlen
+  .equ STD_CPI_SAVED_TOP, STD_STACK_TOP
+  .equ STD_CPI_MAX, \n
   .equ STD_CPI_SIZE, \n * CPI_META_SIZE
   STD_STACK_ALLOC STD_CPI_METAS, STD_CPI_SIZE
   .equ STD_CPI_SIZE, \n * CPI_INFO_SIZE
@@ -213,8 +207,12 @@ std_sys_create_account_call_\@:
 .endm
 
 # Append account pointer \acct with AccountMeta flags \writable and \signer
-# (immediates, 0 or 1). \acct is any register but \t0. Clobbers \t0.
+# (immediates, 0 or 1). Fails assembly if pushed more than \n times.
+# \acct is any register but \t0. Clobbers \t0.
 .macro STD_CPI_PUSH acct, writable, signer, t0
+  .equ STD_CPI_N, STD_CPI_N + 1
+  .equ STD_CPI_CHK, STD_CPI_MAX / STD_CPI_N
+  .equ STD_CPI_CHK, 1 / STD_CPI_CHK
   .equ STD_CPI_FLAGS, \signer * 256
   .equ STD_CPI_FLAGS, STD_CPI_FLAGS + \writable
   mov64 \t0, \acct
@@ -224,11 +222,11 @@ std_sys_create_account_call_\@:
   STD_CPI_INFO r10, STD_CPI_INFO_AT, \acct, \t0
   .equ STD_CPI_META_AT, STD_CPI_META_AT + CPI_META_SIZE
   .equ STD_CPI_INFO_AT, STD_CPI_INFO_AT + CPI_INFO_SIZE
-  .equ STD_CPI_N, STD_CPI_N + 1
 .endm
 
 # Invoke the program whose *account pointer* is \prog with the pushed
-# accounts and the data region. \signers points at \nsigners SolSignerSeeds
+# accounts and the data region, then release the CPI's std.stack regions so
+# subsequent CPIs reuse the bytes. \signers points at \nsigners SolSignerSeeds
 # entries ({seed array*, count}, 16 bytes each — std.pda builds the seed
 # arrays); pass 0, 0 when no PDA signs. \prog is any register, \signers any
 # but r0, \nsigners an immediate. Clobbers r0-r5.
@@ -253,6 +251,7 @@ std_sys_create_account_call_\@:
   sub64 r2, STD_CPI_INFOS
   mov64 r3, STD_CPI_N
   call sol_invoke_signed_c
+  .equ STD_STACK_TOP, STD_CPI_SAVED_TOP
 .endm
 
 # PDA-signed System program transfer: \lamports from \from (PDA) to \to, both
@@ -269,7 +268,8 @@ std_sys_create_account_call_\@:
 .equ STD_STS_INFOS,  216
 
 .macro STD_SYS_TRANSFER_SIGNED from, to, sysprog, lamports, seeds, nseeds
-  stxdw [r10 - STD_STS_SIGNER + 0], \seeds
+  mov64 r3, \seeds
+  stxdw [r10 - STD_STS_SIGNER + 0], r3
   stdw [r10 - STD_STS_SIGNER + 8], \nseeds
 
   mov64 r4, r10
@@ -317,7 +317,8 @@ std_sys_transfer_signed_call_\@:
 .equ STD_SAL_INFOS,  144
 
 .macro STD_SYS_ALLOCATE acct, sysprog, space, seeds, nseeds
-  stxdw [r10 - STD_SAL_SIGNER + 0], \seeds
+  mov64 r3, \seeds
+  stxdw [r10 - STD_SAL_SIGNER + 0], r3
   stdw [r10 - STD_SAL_SIGNER + 8], \nseeds
 
   mov64 r4, r10
@@ -361,7 +362,8 @@ std_sys_allocate_call_\@:
 .equ STD_SAS_INFOS,  168
 
 .macro STD_SYS_ASSIGN acct, sysprog, ownerp, seeds, nseeds
-  stxdw [r10 - STD_SAS_SIGNER + 0], \seeds
+  mov64 r3, \seeds
+  stxdw [r10 - STD_SAS_SIGNER + 0], r3
   stdw [r10 - STD_SAS_SIGNER + 8], \nseeds
 
   mov64 r4, r10
@@ -426,4 +428,62 @@ std_sys_assign_call_\@:
 .macro STD_CPI_SIGNERS_PTR dst
   mov64 \dst, r10
   sub64 \dst, STD_CPI_SIGNERS
+.endm
+
+# System program CreateAccountAllowPrefund (disc 13): like CreateAccount, but
+# succeeds even if \new was already pre-funded with lamports (prevents the
+# 1-lamport PDA init DoS). Account order is [0] \new (w,s), [1] \payer (w,s).
+#
+# \payer, \new, \sysprog, \ownerp live in r6-r9. \lamports and \space may live
+# in r0 or r2 (or r6-r9), or be immediates < 2^31. \seeds is any register or
+# immediate 0 when unsigned (consumed first); \nseeds is an immediate (0 = no
+# PDA signer). Uses the std.cpi frame and clobbers r0-r5.
+.equ STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND, 13
+
+.macro STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
+  mov64 r3, \seeds
+  stxdw [r10 - STD_SCA_SIGNER + 0], r3
+  stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
+
+  mov64 r4, r10
+  sub64 r4, STD_SCA_METAS
+  STD_CPI_META r4, 0,  \new,   r3
+  stb [r4 + 9], 1
+  STD_CPI_META r4, 16, \payer, r3
+
+  # bincode CreateAccountAllowPrefund: u32 13, u64 lamports, u64 space, pubkey owner
+  mov64 r5, r10
+  sub64 r5, STD_SCA_DATA
+  stw [r5 + 0], STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND
+  mov64 r3, \lamports
+  stxdw [r5 + 4], r3
+  mov64 r3, \space
+  stxdw [r5 + 12], r3
+  ldxdw r3, [\ownerp + 0]
+  stxdw [r5 + 20], r3
+  ldxdw r3, [\ownerp + 8]
+  stxdw [r5 + 28], r3
+  ldxdw r3, [\ownerp + 16]
+  stxdw [r5 + 36], r3
+  ldxdw r3, [\ownerp + 24]
+  stxdw [r5 + 44], r3
+
+  mov64 r1, r10
+  sub64 r1, STD_SCA_IX
+  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 52, r3
+
+  mov64 r2, r10
+  sub64 r2, STD_SCA_INFOS
+  STD_CPI_INFO r2, 0,  \new,   r3
+  STD_CPI_INFO r2, 56, \payer, r3
+
+  mov64 r4, 0
+  mov64 r5, \nseeds
+  jeq r5, 0, std_sys_cap_call_\@
+  mov64 r4, r10
+  sub64 r4, STD_SCA_SIGNER
+  mov64 r5, 1
+std_sys_cap_call_\@:
+  mov64 r3, 2
+  call sol_invoke_signed_c
 .endm

@@ -88,17 +88,19 @@ std_acct_snap_done_\@:
 .endm
 
 # Resize \acct's data length to \new_len, bounded by
-# original_data_len + MAX_GROWTH (requires STD_ACCT_SNAPSHOT_LEN or
-# STD_ACCT_SNAPSHOT_ALL before the first realloc).
-# \t0 must be distinct from \acct and \new_len (and not r0). Clobbers \t0.
+# original_data_len + MAX_GROWTH. Caller MUST call STD_ACCT_SNAPSHOT_LEN or
+# STD_ACCT_SNAPSHOT_ALL before the first realloc (otherwise ACCT_ORIG_DATA_LEN
+# is 0 and even shrinking a >10240-byte account will fail).
+# \new_len may be any register outside r0 and \t0, or an immediate < 2^31.
+# \t0 must be distinct from \acct and r0. Clobbers r0 and \t0.
 .macro STD_ACCT_REALLOC acct, new_len, err, t0
   ldxw \t0, [\acct + ACCT_ORIG_DATA_LEN]
   add64 \t0, MAX_GROWTH
-  jle \new_len, \t0, std_acct_realloc_ok_\@
+  mov64 r0, \new_len
+  jle r0, \t0, std_acct_realloc_ok_\@
   STD_FAIL \err
 std_acct_realloc_ok_\@:
-  mov64 \t0, \new_len
-  stxdw [\acct + ACCT_DATA_LEN], \t0
+  stxdw [\acct + ACCT_DATA_LEN], r0
 .endm
 
 # Resize \acct's data length to \new_len (bounded by

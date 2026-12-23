@@ -79,6 +79,11 @@
 # bytes) and hashes min || max with sol_sha256. Allocates 88 bytes on
 # std.stack; preserves r6-r9. Pass pointer/length arguments outside r0-r1
 # (e.g. r6-r9). Clobbers r0-r5.
+#
+# SECURITY: leaves are NOT domain-separated here (no 0x00/0x01 node prefix).
+# Callers must hash raw leaf payloads with a distinct prefix (or enforce fixed
+# proof depth / non-32-byte leaf preimages) so an internal node cannot be
+# submitted as a forged leaf.
 .macro STD_MERKLE_VERIFY_SHA256 root_ptr, leaf_ptr, proof_ptr, proof_len, err
   STD_STACK_ALLOC STD_MERKLE_CUR, 32
   STD_STACK_ALLOC STD_MERKLE_SLICES, 32

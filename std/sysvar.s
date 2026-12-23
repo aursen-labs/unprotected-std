@@ -255,6 +255,9 @@ std_rent_mb_done_\@:
 .endm
 
 # Instructions sysvar (Sysvar1nstructions1111111111111111111111111) helpers.
+# SECURITY: always verify the account key with STD_REQUIRE_INSTRUCTIONS_SYSVAR
+# (from std.ids) before reading, or an attacker can pass a forged account.
+#
 # Layout in account data (all integers little-endian):
 #   [0..2)            u16 num_instructions
 #   [2..2+2*n)        u16 byte offsets to each serialized instruction
@@ -275,11 +278,17 @@ std_rent_mb_done_\@:
 .endm
 
 # dst <- pointer to the serialized instruction at \idx (register or immediate)
-# inside Instructions sysvar account pointer \acct. Reads the little-endian
-# u16 offset table at [ACCT_DATA + 2 + 2*idx] (Pinocchio v0.12 PR #435).
-# \dst and \tmp must be distinct registers and not alias \acct. Clobbers \tmp.
-.macro STD_IX_SYSVAR_AT dst, acct, idx, tmp
+# inside Instructions sysvar account pointer \acct, exiting \err if \idx >=
+# num_instructions. Reads the little-endian u16 offset table at
+# [ACCT_DATA + 2 + 2*idx].
+# \dst and \tmp must be distinct registers and neither may alias \acct (or r0
+# on failure). Clobbers \tmp (and r0 on failure).
+.macro STD_IX_SYSVAR_AT dst, acct, idx, err, tmp
+  ldxh \dst, [\acct + ACCT_DATA + 0]
   mov64 \tmp, \idx
+  jlt \tmp, \dst, std_ix_sysvar_at_ok_\@
+  STD_FAIL \err
+std_ix_sysvar_at_ok_\@:
   lsh64 \tmp, 1
   add64 \tmp, \acct
   ldxh \dst, [\tmp + ACCT_DATA + 2]

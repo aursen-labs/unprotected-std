@@ -9,6 +9,7 @@ use {
     mollusk_svm::{Mollusk, result::ProgramResult},
     solana_account::Account,
     solana_instruction::{AccountMeta, Instruction},
+    solana_program_error::ProgramError,
     solana_pubkey::Pubkey,
     solana_system_interface::program as system_program,
     std::{env, fs, path::Path, process::Command, sync::OnceLock},
@@ -25,6 +26,10 @@ const VAULT_LAMPORTS: u64 = 10_000_000;
 /// return its ELF, or `None` when `sbpf` is not installed.
 fn build_program(tag: &str, config: &Path, source: &Path) -> Option<Vec<u8>> {
     if Command::new("sbpf").arg("--version").output().is_err() {
+        assert!(
+            env::var_os("CI").is_none(),
+            "sbpf must be on PATH in CI (refusing to silently skip execution tests)"
+        );
         eprintln!("skipped: sbpf not on PATH");
         return None;
     }
@@ -131,7 +136,7 @@ fn vault_example_dispatches_deposit() {
     let mut data = vec![0];
     data.extend_from_slice(&amount.to_le_bytes());
 
-    let result = mollusk.process_instruction(&instruction(data, true, vault), &accounts);
+    let result = mollusk.process_instruction(&instruction(data.clone(), true, vault), &accounts);
     assert_eq!(
         result.program_result,
         ProgramResult::Success,
@@ -142,6 +147,34 @@ fn vault_example_dispatches_deposit() {
     assert_eq!(
         result.get_account(&OWNER).unwrap().lamports,
         owner_lamports - amount
+    );
+
+    // Truncated instruction data (1 byte instead of 9) rejected
+    let res = mollusk.process_instruction(&instruction(vec![0], true, vault), &accounts);
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
+
+    // Too few accounts rejected
+    let mut short_ix = instruction(data.clone(), true, vault);
+    short_ix.accounts.pop();
+    let res = mollusk.process_instruction(&short_ix, &accounts[..2]);
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::NotEnoughAccountKeys)
+    );
+
+    // Forged system program rejected
+    let fake_sys = Pubkey::new_from_array([0x55u8; 32]);
+    let mut bad_sys_ix = instruction(data, true, vault);
+    bad_sys_ix.accounts[2] = AccountMeta::new_readonly(fake_sys, false);
+    let mut bad_sys_accts = accounts;
+    bad_sys_accts[2].0 = fake_sys;
+    let res = mollusk.process_instruction(&bad_sys_ix, &bad_sys_accts);
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::IncorrectProgramId)
     );
 }
 
@@ -185,7 +218,10 @@ fn cpi_builder_matches_create_account() {
     ];
     let result =
         mollusk.process_instruction(&instruction(vec![INIT_PUSH], true, impostor), &accounts);
-    assert!(matches!(result.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::InvalidSeeds)
+    );
 }
 
 #[test]
@@ -254,10 +290,9 @@ fn init_then_check_runs_end_to_end() {
         (system_program::ID, system_account()),
     ];
     let result = mollusk.process_instruction(&instruction(data.clone(), true, impostor), &accounts);
-    assert!(
-        matches!(result.program_result, ProgramResult::Failure(_)),
-        "impostor account must be rejected, got {:?}",
-        result.program_result
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::InvalidSeeds)
     );
 
     // wrong stored bump: same account, hash of a different bump
@@ -269,10 +304,9 @@ fn init_then_check_runs_end_to_end() {
         (system_program::ID, system_account()),
     ];
     let result = mollusk.process_instruction(&instruction(data, true, vault), &accounts);
-    assert!(
-        matches!(result.program_result, ProgramResult::Failure(_)),
-        "tampered bump must be rejected, got {:?}",
-        result.program_result
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::InvalidSeeds)
     );
 
     // init without the owner's signature: STD_REQUIRE_SIGNER exits
@@ -282,18 +316,23 @@ fn init_then_check_runs_end_to_end() {
         (system_program::ID, system_account()),
     ];
     let result = mollusk.process_instruction(&instruction(vec![INIT], false, vault), &accounts);
-    assert!(
-        matches!(result.program_result, ProgramResult::Failure(_)),
-        "unsigned init must be rejected, got {:?}",
-        result.program_result
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::MissingRequiredSignature)
     );
 
     // Empty data and unknown one-byte discriminators are owned by DISPATCH.
     let result = mollusk.process_instruction(&instruction(vec![], true, vault), &accounts);
-    assert!(matches!(result.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 
     let result = mollusk.process_instruction(&instruction(vec![9], true, vault), &accounts);
-    assert!(matches!(result.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        result.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 }
 
 // ============================================================================
@@ -396,7 +435,10 @@ fn dispatch8_routes_and_rejects() {
         },
         &[],
     );
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 
     // Unknown 8-byte discriminator rejected
     let res = mollusk.process_instruction(
@@ -407,7 +449,10 @@ fn dispatch8_routes_and_rejects() {
         },
         &[],
     );
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 }
 
 #[test]
@@ -472,7 +517,10 @@ fn stdlib_assert_guards() {
     let mut bad_disc = accounts.clone();
     bad_disc[0].1.data[0] = 0xff;
     let res = mollusk.process_instruction(&make_ix(2, 8, false, false), &bad_disc);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidAccountData)
+    );
 
     // Valid mode 1 (DISC1 == 0x42)
     owned_acct.data[0] = 0x42;
@@ -483,27 +531,42 @@ fn stdlib_assert_guards() {
 
     // Too few accounts fails STD_REQUIRE_NUM_ACCOUNTS
     let res = mollusk.process_instruction(&make_ix(0, 8, false, true), &accounts[..2]);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::NotEnoughAccountKeys)
+    );
 
-    // Duplicate account fails STD_REQUIRE_NOT_DUP
+    // Duplicate account fails STD_REQUIRE_KEY_NEQ
     let res = mollusk.process_instruction(&make_ix(0, 8, true, false), &accounts);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
 
     // Wrong ix_data exact length fails STD_REQUIRE_IX_DATA_LEN
     let res = mollusk.process_instruction(&make_ix(0, 4, false, false), &accounts);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 
     // Short account data (< 8 bytes) fails STD_REQUIRE_DATA_LEN_MIN
     let mut short_accts = accounts.clone();
     short_accts[0].1.data = vec![1, 2, 3];
     let res = mollusk.process_instruction(&make_ix(0, 8, false, false), &short_accts);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::AccountDataTooSmall)
+    );
 
     // Wrong owner on system-owned account fails STD_REQUIRE_SYSTEM_OWNER
     let mut bad_owner = accounts.clone();
     bad_owner[1].1.owner = PROGRAM_ID;
     let res = mollusk.process_instruction(&make_ix(0, 8, false, false), &bad_owner);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::IllegalOwner)
+    );
 }
 
 #[test]
@@ -571,7 +634,10 @@ fn stdlib_ids_match_solana_pubkeys() {
         data: vec![2],
     };
     let res = mollusk.process_instruction(&bad_ix, &accts);
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::IncorrectProgramId)
+    );
 }
 
 #[test]
@@ -660,10 +726,10 @@ fn stdlib_math_checked_and_mul_div() {
     };
     let fail = |op: u8, a: u64, b: u64, c: u64| {
         let res = run(op, a, b, c);
-        assert!(
-            matches!(res.program_result, ProgramResult::Failure(_)),
-            "expected fail for op {op} ({a}, {b}, {c}), got {:?}",
-            res.program_result
+        assert_eq!(
+            res.program_result,
+            ProgramResult::Failure(ProgramError::ArithmeticOverflow),
+            "expected overflow for op {op} ({a}, {b}, {c})"
         );
     };
 
@@ -748,6 +814,24 @@ fn stdlib_math_checked_and_mul_div() {
     fail(9, 10, 20, 0);
     fail(10, u64::MAX, u64::MAX, u64::MAX - 1);
     fail(10, 10, 20, 0);
+
+    // 11: STD_CHECKED_ADD r6, r6 (same-register aliasing)
+    assert_eq!(ok_u64(11, 0, 0, 0), 0);
+    assert_eq!(ok_u64(11, 12345, 0, 0), 24690);
+    assert_eq!(ok_u64(11, (1u64 << 63) - 1, 0, 0), u64::MAX - 1);
+    fail(11, 1u64 << 63, 0, 0);
+    fail(11, u64::MAX, 0, 0);
+
+    // 12: STD_CHECKED_MUL r6, r6 (same-register squaring)
+    assert_eq!(ok_u64(12, 0, 0, 0), 0);
+    assert_eq!(ok_u64(12, 1, 0, 0), 1);
+    assert_eq!(ok_u64(12, 5, 0, 0), 25);
+    assert_eq!(
+        ok_u64(12, (1u64 << 32) - 1, 0, 0),
+        ((1u64 << 32) - 1) * ((1u64 << 32) - 1)
+    );
+    fail(12, 1u64 << 32, 0, 0);
+    fail(12, u64::MAX, 0, 0);
 }
 
 #[test]
@@ -869,7 +953,10 @@ fn stdlib_account_mutations() {
         },
         &[(a_key, acct_a.clone()), (b_key, acct_b.clone())],
     );
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InsufficientFunds)
+    );
 
     // Safe close: drains lamports, zeroes data, clears len, reassigns owner to System
     let res = mollusk.process_instruction(
@@ -902,7 +989,10 @@ fn stdlib_account_mutations() {
         },
         &[(a_key, acct_a.clone()), (b_key, acct_b.clone())],
     );
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
 
     // Realloc grow with zero-init & shrink & exceed MAX_GROWTH
     let mut data = vec![9u8, 1];
@@ -935,6 +1025,20 @@ fn stdlib_account_mutations() {
     assert_eq!(res.program_result, ProgramResult::Success);
     assert_eq!(res.get_account(&a_key).unwrap().data.len(), 16);
 
+    // Shrink via STD_ACCT_REALLOC with immediate new_len = 16
+    let mut data = vec![9u8, 2];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![AccountMeta::new(a_key, false)],
+            data,
+        },
+        &[(a_key, acct_a.clone())],
+    );
+    assert_eq!(res.program_result, ProgramResult::Success);
+    assert_eq!(res.get_account(&a_key).unwrap().data.len(), 16);
+
     // Exceeding MAX_GROWTH (10240) fails
     let mut data = vec![9u8, 0];
     data.extend_from_slice(&20_000u64.to_le_bytes());
@@ -946,7 +1050,10 @@ fn stdlib_account_mutations() {
         },
         &[(a_key, acct_a)],
     );
-    assert!(matches!(res.program_result, ProgramResult::Failure(_)));
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidRealloc)
+    );
 }
 
 #[test]
@@ -1040,6 +1147,67 @@ fn stdlib_cpi_sys_signed_alloc_assign_and_signers() {
     assert_eq!(created.owner, PROGRAM_ID);
     assert_eq!(created.data.len(), 32);
     assert_eq!(created.lamports, 2_000_000);
+
+    // 17a: STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND on a 1-lamport prefunded PDA
+    let mut data = vec![17u8, 1, bump];
+    data.extend_from_slice(&1_999_999u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(OWNER, true),
+                AccountMeta::new(pda, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data,
+        },
+        &[
+            (OWNER, wallet(10_000_000)),
+            (pda, wallet(1)),
+            (system_program::ID, system_account()),
+        ],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Success,
+        "{:?}",
+        res.raw_result
+    );
+    let prefunded = res.get_account(&pda).unwrap();
+    assert_eq!(prefunded.owner, PROGRAM_ID);
+    assert_eq!(prefunded.data.len(), 48);
+    assert_eq!(prefunded.lamports, 2_000_000);
+
+    // 17b: STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND unsigned (0, 0) with tx-signed new account
+    let fresh = Pubkey::new_from_array([31u8; 32]);
+    let mut data = vec![17u8, 0, 0];
+    data.extend_from_slice(&2_000_000u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(OWNER, true),
+                AccountMeta::new(fresh, true),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data,
+        },
+        &[
+            (OWNER, wallet(10_000_000)),
+            (fresh, wallet(5)),
+            (system_program::ID, system_account()),
+        ],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Success,
+        "{:?}",
+        res.raw_result
+    );
+    let created_unsigned = res.get_account(&fresh).unwrap();
+    assert_eq!(created_unsigned.owner, PROGRAM_ID);
+    assert_eq!(created_unsigned.data.len(), 48);
+    assert_eq!(created_unsigned.lamports, 2_000_005);
 }
 
 #[test]
@@ -1071,7 +1239,7 @@ fn stdlib_spl_cpis_and_return_data() {
     let check_spl = |sub_op: u8, want_n: u8, want_flags: &[(u8, u8)], want_ix_data: &[u8]| {
         let mut metas = vec![
             AccountMeta::new(keys[0], true),
-            AccountMeta::new(keys[1], false),
+            AccountMeta::new(keys[1], true),
             AccountMeta::new(keys[2], true),
             AccountMeta::new(keys[3], true),
         ];
@@ -1081,7 +1249,7 @@ fn stdlib_spl_cpis_and_return_data() {
             (keys[2], wallet(1_000)),
             (keys[3], wallet(1_000)),
         ];
-        if sub_op >= 5 {
+        if sub_op == 5 || sub_op == 6 {
             metas.push(AccountMeta::new_readonly(keys[4], false));
             metas.push(AccountMeta::new_readonly(keys[5], false));
             accts.push((keys[4], wallet(1_000)));
@@ -1162,6 +1330,36 @@ fn stdlib_spl_cpis_and_return_data() {
         &[(1, 1), (1, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
         &[1],
     );
+
+    // 7: STD_SPL_APPROVE (amount = 222)
+    let mut d = vec![4u8];
+    d.extend_from_slice(&222u64.to_le_bytes());
+    check_spl(7, 3, &[(1, 0), (0, 0), (0, 1)], &d);
+
+    // 8: STD_SPL_REVOKE
+    check_spl(8, 2, &[(1, 0), (0, 1)], &[5]);
+
+    // 9: STD_SPL_SET_AUTHORITY (CloseAccount=3, Some(keys[2]))
+    let mut d = vec![6u8, 3, 1];
+    d.extend_from_slice(keys[2].as_ref());
+    check_spl(9, 2, &[(1, 0), (0, 1)], &d);
+
+    // 10: STD_SPL_CLEAR_AUTHORITY (CloseAccount=3, None)
+    check_spl(10, 2, &[(1, 0), (0, 1)], &[6, 3, 0]);
+
+    // 11: STD_SPL_MINT_TO_CHECKED (amount = 333, decimals = 9 in r0)
+    let mut d = vec![14u8];
+    d.extend_from_slice(&333u64.to_le_bytes());
+    d.push(9);
+    check_spl(11, 3, &[(1, 0), (1, 0), (0, 1)], &d);
+
+    // 12: STD_SPL_SYNC_NATIVE
+    check_spl(12, 1, &[(1, 0)], &[17]);
+
+    // 13: STD_SPL_INITIALIZE_ACCOUNT3 (owner = keys[2])
+    let mut d = vec![18u8];
+    d.extend_from_slice(keys[2].as_ref());
+    check_spl(13, 2, &[(1, 0), (0, 0)], &d);
 }
 
 #[test]
@@ -1301,24 +1499,24 @@ fn stdlib_hash_and_merkle_verify() {
     // Tampered leaf fails
     let mut bad_leaf = leaf0;
     bad_leaf[0] ^= 1;
-    assert!(matches!(
+    assert_eq!(
         verify(&root, &bad_leaf, &[leaf1, n23]).program_result,
-        ProgramResult::Failure(_)
-    ));
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
 
     // Tampered proof fails
-    assert!(matches!(
+    assert_eq!(
         verify(&root, &leaf0, &[leaf2, n23]).program_result,
-        ProgramResult::Failure(_)
-    ));
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
 
     // Tampered root fails
     let mut bad_root = root;
     bad_root[31] ^= 1;
-    assert!(matches!(
+    assert_eq!(
         verify(&bad_root, &leaf0, &[leaf1, n23]).program_result,
-        ProgramResult::Failure(_)
-    ));
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
 }
 
 fn build_r2_entry_fixture() -> Option<&'static [u8]> {
@@ -1446,8 +1644,9 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
         },
         &r_accts,
     );
-    assert!(
-        matches!(res.program_result, ProgramResult::Failure(_)),
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidRealloc),
         "multi-realloc beyond orig + MAX_GROWTH must fail"
     );
 
@@ -1483,8 +1682,10 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
     );
     assert_eq!(res.return_data, vec![1, 0, 1, 0]);
 
-    // 4. Instructions sysvar LE introspection (STD_IX_SYSVAR_COUNT / CURRENT_INDEX / AT)
-    let ixs_key = Pubkey::new_from_array([90u8; 32]);
+    // 4. Instructions sysvar LE introspection (STD_REQUIRE_INSTRUCTIONS_SYSVAR + bounds-checked AT)
+    let ixs_key: Pubkey = "Sysvar1nstructions1111111111111111111111111"
+        .parse()
+        .unwrap();
     // 2 instructions: offsets at [2..4]=6 and [4..6]=10; payloads u32 at 6 and 10; current=1 at [14..16]
     let mut ixs_data = Vec::new();
     ixs_data.extend_from_slice(&2u16.to_le_bytes()); // num_instructions = 2
@@ -1494,21 +1695,22 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
     ixs_data.extend_from_slice(&0x55667788u32.to_le_bytes()); // ix[1] bytes
     ixs_data.extend_from_slice(&1u16.to_le_bytes()); // current_index = 1
 
+    let sysvar_owner: Pubkey = "Sysvar1111111111111111111111111111111111111"
+        .parse()
+        .unwrap();
+    let ixs_acct = Account {
+        lamports: 1,
+        data: ixs_data,
+        owner: sysvar_owner,
+        ..Account::default()
+    };
     let res = mollusk.process_instruction(
         &Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![AccountMeta::new_readonly(ixs_key, false)],
             data: vec![3, 1],
         },
-        &[(
-            ixs_key,
-            Account {
-                lamports: 1,
-                data: ixs_data,
-                owner: system_program::ID,
-                ..Account::default()
-            },
-        )],
+        &[(ixs_key, ixs_acct.clone())],
     );
     assert_eq!(
         res.program_result,
@@ -1520,12 +1722,616 @@ fn pinocchio_v012_simd0449_entrypoint_and_macros() {
         u16::from_le_bytes(res.return_data[0..2].try_into().unwrap()),
         2
     );
+    // Agave writes the real current instruction index (0) into the real Instructions sysvar
     assert_eq!(
         u16::from_le_bytes(res.return_data[2..4].try_into().unwrap()),
-        1
+        0
     );
     assert_eq!(
         u32::from_le_bytes(res.return_data[4..8].try_into().unwrap()),
         0x55667788
     );
+
+    // Out-of-bounds instruction index (idx == count == 2) rejected
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![AccountMeta::new_readonly(ixs_key, false)],
+            data: vec![3, 2],
+        },
+        &[(ixs_key, ixs_acct.clone())],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
+
+    // Forged instructions sysvar account key rejected
+    let forged_key = Pubkey::new_from_array([90u8; 32]);
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![AccountMeta::new_readonly(forged_key, false)],
+            data: vec![3, 1],
+        },
+        &[(forged_key, ixs_acct)],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::IncorrectProgramId)
+    );
+}
+
+// ============================================================================
+// SPL Token Escrow example (examples/escrow/escrow.s): Make, Take, Refund
+// ============================================================================
+
+fn build_escrow_example() -> Option<&'static [u8]> {
+    static ELF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/escrow");
+        build_program(
+            "escrow-example",
+            &example.join("charybdis.toml"),
+            &example.join("escrow.s"),
+        )
+    })
+    .as_deref()
+}
+
+fn build_mock_token_fixture() -> Option<&'static [u8]> {
+    static ELF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture = root.join("tests/mollusk");
+        build_program(
+            "mock-token",
+            &fixture.join("charybdis.toml"),
+            &fixture.join("src/mock_token/mock_token.s"),
+        )
+    })
+    .as_deref()
+}
+
+fn token_program_id() -> Pubkey {
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        .parse()
+        .unwrap()
+}
+
+fn spl_token_account(mint: Pubkey, owner: Pubkey, amount: u64, lamports: u64) -> Account {
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1; // AccountState::Initialized
+    Account {
+        lamports,
+        data,
+        owner: token_program_id(),
+        ..Account::default()
+    }
+}
+
+fn token_amount(acct: &Account) -> u64 {
+    read_u64_le(&acct.data, 64)
+}
+
+fn escrow_mollusk(escrow_elf: &[u8], token_elf: &[u8]) -> (Mollusk, Account) {
+    let loader: Pubkey = "BPFLoaderUpgradeab1e11111111111111111111111"
+        .parse()
+        .unwrap();
+    let tok_id = token_program_id();
+    let mut mollusk = Mollusk::default();
+    mollusk.add_program_with_loader_and_elf(&PROGRAM_ID, &loader, escrow_elf);
+    mollusk.add_program_with_loader_and_elf(&tok_id, &loader, token_elf);
+    let tok_acct = Account {
+        lamports: 1,
+        data: vec![],
+        owner: loader,
+        executable: true,
+        rent_epoch: 0,
+    };
+    (mollusk, tok_acct)
+}
+
+#[test]
+fn escrow_example_make_take_and_refund() {
+    let Some(escrow_elf) = build_escrow_example() else {
+        return;
+    };
+    let Some(token_elf) = build_mock_token_fixture() else {
+        return;
+    };
+    let (mollusk, tok_acct) = escrow_mollusk(escrow_elf, token_elf);
+    let tok_id = token_program_id();
+
+    let maker = Pubkey::new_from_array([101u8; 32]);
+    let taker = Pubkey::new_from_array([102u8; 32]);
+    let mint_a = Pubkey::new_from_array([103u8; 32]);
+    let mint_b = Pubkey::new_from_array([104u8; 32]);
+    let maker_ata_a = Pubkey::new_from_array([105u8; 32]);
+    let maker_ata_b = Pubkey::new_from_array([106u8; 32]);
+    let taker_ata_a = Pubkey::new_from_array([107u8; 32]);
+    let taker_ata_b = Pubkey::new_from_array([108u8; 32]);
+    let vault = Pubkey::new_from_array([109u8; 32]);
+
+    let seed: u64 = 42;
+    let deposit: u64 = 500;
+    let receive: u64 = 200;
+    let (escrow, bump) = Pubkey::find_program_address(
+        &[b"escrow", maker.as_ref(), &seed.to_le_bytes()],
+        &PROGRAM_ID,
+    );
+
+    let maker_init_lamports = 10_000_000u64;
+    let vault_rent = 2_039_280u64;
+    let escrow_rent = mollusk.sysvars.rent.minimum_balance(146);
+
+    // --- 1. Make ---
+    let mut make_data = vec![0u8];
+    make_data.extend_from_slice(&seed.to_le_bytes());
+    make_data.extend_from_slice(&deposit.to_le_bytes());
+    make_data.extend_from_slice(&receive.to_le_bytes());
+
+    let make_ix = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(maker, true),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(mint_a, false),
+            AccountMeta::new_readonly(mint_b, false),
+            AccountMeta::new(maker_ata_a, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(tok_id, false),
+        ],
+        data: make_data.clone(),
+    };
+    let make_accounts = vec![
+        (maker, wallet(maker_init_lamports)),
+        (escrow, wallet(0)),
+        (mint_a, wallet(1)),
+        (mint_b, wallet(1)),
+        (
+            maker_ata_a,
+            spl_token_account(mint_a, maker, 1_000, vault_rent),
+        ),
+        (vault, spl_token_account(mint_a, escrow, 0, vault_rent)),
+        (system_program::ID, system_account()),
+        (tok_id, tok_acct.clone()),
+    ];
+
+    let make_res = mollusk.process_instruction(&make_ix, &make_accounts);
+    assert_eq!(
+        make_res.program_result,
+        ProgramResult::Success,
+        "make: {:?}",
+        make_res.raw_result
+    );
+    eprintln!("escrow make: {} CU", make_res.compute_units_consumed);
+
+    let escrow_after_make = make_res.get_account(&escrow).unwrap().clone();
+    assert_eq!(escrow_after_make.owner, PROGRAM_ID);
+    assert_eq!(escrow_after_make.lamports, escrow_rent);
+    assert_eq!(escrow_after_make.data.len(), 146);
+    assert_eq!(escrow_after_make.data[0], 1);
+    assert_eq!(read_u64_le(&escrow_after_make.data, 1), seed);
+    assert_eq!(&escrow_after_make.data[9..41], maker.as_ref());
+    assert_eq!(&escrow_after_make.data[41..73], mint_a.as_ref());
+    assert_eq!(&escrow_after_make.data[73..105], mint_b.as_ref());
+    assert_eq!(&escrow_after_make.data[105..137], vault.as_ref());
+    assert_eq!(read_u64_le(&escrow_after_make.data, 137), receive);
+    assert_eq!(escrow_after_make.data[145], bump);
+
+    let maker_after_make = make_res.get_account(&maker).unwrap().clone();
+    assert_eq!(maker_after_make.lamports, maker_init_lamports - escrow_rent);
+    let maker_ata_a_after_make = make_res.get_account(&maker_ata_a).unwrap().clone();
+    assert_eq!(token_amount(&maker_ata_a_after_make), 500);
+    let vault_after_make = make_res.get_account(&vault).unwrap().clone();
+    assert_eq!(token_amount(&vault_after_make), deposit);
+
+    // --- 2. Take ---
+    let mut take_data = vec![1u8];
+    take_data.extend_from_slice(&deposit.to_le_bytes());
+    take_data.extend_from_slice(&receive.to_le_bytes());
+    let take_ix = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(taker, true),
+            AccountMeta::new(maker, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(mint_a, false),
+            AccountMeta::new_readonly(mint_b, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(taker_ata_a, false),
+            AccountMeta::new(taker_ata_b, false),
+            AccountMeta::new(maker_ata_b, false),
+            AccountMeta::new_readonly(tok_id, false),
+        ],
+        data: take_data,
+    };
+    let take_accounts = vec![
+        (taker, wallet(5_000_000)),
+        (maker, maker_after_make.clone()),
+        (escrow, escrow_after_make.clone()),
+        (mint_a, wallet(1)),
+        (mint_b, wallet(1)),
+        (vault, vault_after_make.clone()),
+        (taker_ata_a, spl_token_account(mint_a, taker, 0, vault_rent)),
+        (
+            taker_ata_b,
+            spl_token_account(mint_b, taker, 300, vault_rent),
+        ),
+        (
+            maker_ata_b,
+            spl_token_account(mint_b, maker, 50, vault_rent),
+        ),
+        (tok_id, tok_acct.clone()),
+    ];
+
+    let take_res = mollusk.process_instruction(&take_ix, &take_accounts);
+    assert_eq!(
+        take_res.program_result,
+        ProgramResult::Success,
+        "take: {:?}",
+        take_res.raw_result
+    );
+    eprintln!("escrow take: {} CU", take_res.compute_units_consumed);
+
+    assert_eq!(
+        token_amount(take_res.get_account(&taker_ata_a).unwrap()),
+        500
+    );
+    assert_eq!(
+        token_amount(take_res.get_account(&taker_ata_b).unwrap()),
+        100
+    );
+    assert_eq!(
+        token_amount(take_res.get_account(&maker_ata_b).unwrap()),
+        250
+    );
+    let closed_vault = take_res.get_account(&vault).unwrap();
+    assert_eq!(closed_vault.lamports, 0);
+    assert_eq!(closed_vault.data.len(), 0);
+    assert_eq!(closed_vault.owner, system_program::ID);
+    let closed_escrow = take_res.get_account(&escrow).unwrap();
+    assert_eq!(closed_escrow.lamports, 0);
+    assert_eq!(closed_escrow.data.len(), 0);
+    assert_eq!(closed_escrow.owner, system_program::ID);
+    // Maker got back both escrow_rent and vault_rent
+    assert_eq!(
+        take_res.get_account(&maker).unwrap().lamports,
+        maker_init_lamports + vault_rent
+    );
+
+    // --- 3. Refund (from the post-Make state) ---
+    let refund_ix = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(maker, true),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(mint_a, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(maker_ata_a, false),
+            AccountMeta::new_readonly(tok_id, false),
+        ],
+        data: vec![2],
+    };
+    let refund_accounts = vec![
+        (maker, maker_after_make.clone()),
+        (escrow, escrow_after_make.clone()),
+        (mint_a, wallet(1)),
+        (vault, vault_after_make.clone()),
+        (maker_ata_a, maker_ata_a_after_make.clone()),
+        (tok_id, tok_acct.clone()),
+    ];
+
+    let refund_res = mollusk.process_instruction(&refund_ix, &refund_accounts);
+    assert_eq!(
+        refund_res.program_result,
+        ProgramResult::Success,
+        "refund: {:?}",
+        refund_res.raw_result
+    );
+    eprintln!("escrow refund: {} CU", refund_res.compute_units_consumed);
+
+    assert_eq!(
+        token_amount(refund_res.get_account(&maker_ata_a).unwrap()),
+        1_000
+    );
+    assert_eq!(refund_res.get_account(&vault).unwrap().lamports, 0);
+    assert_eq!(refund_res.get_account(&escrow).unwrap().lamports, 0);
+    assert_eq!(
+        refund_res.get_account(&escrow).unwrap().owner,
+        system_program::ID
+    );
+    assert_eq!(
+        refund_res.get_account(&maker).unwrap().lamports,
+        maker_init_lamports + vault_rent
+    );
+
+    // --- 4. Security / negative checks ---
+    // Unauthorized refund by taker (not maker) rejected
+    let bad_refund_ix = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(taker, true),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(mint_a, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(taker_ata_a, false),
+            AccountMeta::new_readonly(tok_id, false),
+        ],
+        data: vec![2],
+    };
+    let bad_refund_accts = vec![
+        (taker, wallet(5_000_000)),
+        (escrow, escrow_after_make.clone()),
+        (mint_a, wallet(1)),
+        (vault, vault_after_make.clone()),
+        (taker_ata_a, spl_token_account(mint_a, taker, 0, vault_rent)),
+        (tok_id, tok_acct.clone()),
+    ];
+    assert_eq!(
+        mollusk
+            .process_instruction(&bad_refund_ix, &bad_refund_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::IllegalOwner)
+    );
+
+    // Re-init of existing escrow rejected
+    let mut reinit_accts = make_accounts.clone();
+    reinit_accts[1].1 = escrow_after_make.clone();
+    assert_eq!(
+        mollusk
+            .process_instruction(&make_ix, &reinit_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::AccountAlreadyInitialized)
+    );
+
+    // Zero deposit rejected
+    let mut zero_dep_ix = make_ix.clone();
+    zero_dep_ix.data[9..17].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        mollusk
+            .process_instruction(&zero_dep_ix, &make_accounts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
+
+    // Same mint_a == mint_b rejected
+    let mut same_mint_ix = make_ix.clone();
+    same_mint_ix.accounts[3] = AccountMeta::new_readonly(mint_a, false);
+    assert_eq!(
+        mollusk
+            .process_instruction(&same_mint_ix, &make_accounts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
+
+    // Take with wrong maker_ata_b owner (taker tries to pay themselves) rejected
+    let mut steal_take_accts = take_accounts.clone();
+    steal_take_accts[8].1 = spl_token_account(mint_b, taker, 0, vault_rent);
+    assert_eq!(
+        mollusk
+            .process_instruction(&take_ix, &steal_take_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::IllegalOwner)
+    );
+
+    // Take with tampered escrow bump rejected by STD_PDA_CHECK
+    let mut bad_bump_accts = take_accounts.clone();
+    bad_bump_accts[2].1.data[145] = bump.wrapping_add(1);
+    assert_eq!(
+        mollusk
+            .process_instruction(&take_ix, &bad_bump_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidSeeds)
+    );
+
+    // Price protection: Take expecting different deposit or receive rejected
+    // (blocks maker Refund + Make front-running with worse terms)
+    let mut bad_dep_take = take_ix.clone();
+    bad_dep_take.data[1..9].copy_from_slice(&501u64.to_le_bytes());
+    assert_eq!(
+        mollusk
+            .process_instruction(&bad_dep_take, &take_accounts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
+    let mut bad_rcv_take = take_ix.clone();
+    bad_rcv_take.data[9..17].copy_from_slice(&199u64.to_le_bytes());
+    assert_eq!(
+        mollusk
+            .process_instruction(&bad_rcv_take, &take_accounts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidArgument)
+    );
+
+    // Substitute vault (same mint & owner=escrow, different pubkey) rejected
+    let fake_vault = Pubkey::new_from_array([110u8; 32]);
+    let mut sub_vault_ix = take_ix.clone();
+    sub_vault_ix.accounts[5] = AccountMeta::new(fake_vault, false);
+    let mut sub_vault_accts = take_accounts.clone();
+    sub_vault_accts[5] = (
+        fake_vault,
+        spl_token_account(mint_a, escrow, deposit, vault_rent),
+    );
+    assert_eq!(
+        mollusk
+            .process_instruction(&sub_vault_ix, &sub_vault_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidAccountData)
+    );
+
+    // Vault with close_authority, delegate, or frozen state rejected in Make
+    let mut close_auth_accts = make_accounts.clone();
+    close_auth_accts[5].1.data[129..133].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        mollusk
+            .process_instruction(&make_ix, &close_auth_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidAccountData)
+    );
+    let mut delegate_accts = make_accounts.clone();
+    delegate_accts[5].1.data[72..76].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        mollusk
+            .process_instruction(&make_ix, &delegate_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidAccountData)
+    );
+    let mut frozen_accts = make_accounts.clone();
+    frozen_accts[5].1.data[108] = 2;
+    assert_eq!(
+        mollusk
+            .process_instruction(&make_ix, &frozen_accts)
+            .program_result,
+        ProgramResult::Failure(ProgramError::InvalidAccountData)
+    );
+
+    // 1-lamport pre-funded escrow PDA succeeds via CreateAccountAllowPrefund
+    // and maker pays only the exact rent top-up (escrow_rent - 1).
+    let mut prefund_accts = make_accounts;
+    prefund_accts[1].1 = wallet(1);
+    let prefund_res = mollusk.process_instruction(&make_ix, &prefund_accts);
+    assert_eq!(
+        prefund_res.program_result,
+        ProgramResult::Success,
+        "prefunded make: {:?}",
+        prefund_res.raw_result
+    );
+    assert_eq!(
+        prefund_res.get_account(&escrow).unwrap().lamports,
+        escrow_rent
+    );
+    assert_eq!(
+        prefund_res.get_account(&maker).unwrap().lamports,
+        maker_init_lamports - (escrow_rent - 1)
+    );
+}
+
+/// Verify build-time stack/CPI overflow traps and CLI `.include` + stale-file cleanup.
+#[test]
+fn compile_time_guards_and_cli_behavior() {
+    if Command::new("sbpf").arg("--version").output().is_err() {
+        assert!(
+            env::var_os("CI").is_none(),
+            "sbpf must be on PATH in CI (refusing to silently skip build tests)"
+        );
+        return;
+    }
+
+    let run_build = |tag: &str, files: &[(&str, &str)]| -> std::process::Output {
+        let dir = env::temp_dir().join(format!("charybdis-guard-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (rel, body) in files {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+            .arg("build")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        out
+    };
+
+    // 1. STD_STACK_ALLOC past 4096 bytes must fail assembly at build time
+    let out = run_build(
+        "stack-overflow",
+        &[(
+            "src/p/p.s",
+            ".use std.stack : STD_STACK_RESET, STD_STACK_ALLOC\n.globl entrypoint\nentrypoint:\n  STD_STACK_RESET\n  STD_STACK_ALLOC BIG, 3500\n  mov64 r0, 0\n  exit\n",
+        )],
+    );
+    assert!(
+        !out.status.success(),
+        "expected stack overflow trap to fail build"
+    );
+
+    // 2. Pushing more accounts than STD_CPI_BEGIN n must fail assembly at build time
+    let out = run_build(
+        "cpi-push-overflow",
+        &[(
+            "src/p/p.s",
+            ".use std.cpi : STD_CPI_BEGIN, STD_CPI_PUSH\n.globl entrypoint\nentrypoint:\n  STD_CPI_BEGIN 1, 8\n  STD_CPI_PUSH r6, 1, 0, r3\n  STD_CPI_PUSH r7, 1, 0, r3\n  mov64 r0, 0\n  exit\n",
+        )],
+    );
+    assert!(
+        !out.status.success(),
+        "expected extra STD_CPI_PUSH to fail build"
+    );
+
+    // 3. Stale deleted programs do not keep rebuilding, and sibling files copy for .include
+    let dir = env::temp_dir().join(format!("charybdis-cli-clean-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/prog_a")).unwrap();
+    fs::write(
+        dir.join("src/prog_a/prog_a.s"),
+        ".globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/prog_a/helper.inc"), ".equ HELPER_OK, 0\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Sibling file was copied into the work tree
+    assert!(
+        dir.join(".charybdis")
+            .join(dir.file_name().unwrap())
+            .join("src/prog_a/helper.inc")
+            .is_file()
+    );
+
+    // Delete prog_a and add prog_b; work tree should no longer contain prog_a
+    fs::remove_dir_all(dir.join("src/prog_a")).unwrap();
+    fs::create_dir_all(dir.join("src/prog_b")).unwrap();
+    fs::write(
+        dir.join("src/prog_b/prog_b.s"),
+        ".globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !dir.join(".charybdis")
+            .join(dir.file_name().unwrap())
+            .join("src/prog_a")
+            .exists(),
+        "deleted program must be cleared from .charybdis work tree"
+    );
+
+    // Zero programs produces a clear error (not "install sbpf")
+    fs::remove_dir_all(dir.join("src/prog_b")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no programs found") && !stderr.contains("cargo install sbpf"),
+        "unexpected stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

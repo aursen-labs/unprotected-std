@@ -8,7 +8,7 @@
 .text
 .globl entrypoint
 entrypoint:
-  DISPATCH ix_assert_guards, ix_ids_dump, ix_ids_require, ix_struct_layout, ix_mem_ops, ix_math_ops, ix_sysvars, ix_lamports_transfer, ix_acct_close, ix_acct_realloc, ix_sys_pda_transfer, ix_sys_alloc_assign, ix_cpi_signers, ix_spl_cpi, ix_log_all, ix_hash_all, ix_merkle_verify
+  DISPATCH ix_assert_guards, ix_ids_dump, ix_ids_require, ix_struct_layout, ix_mem_ops, ix_math_ops, ix_sysvars, ix_lamports_transfer, ix_acct_close, ix_acct_realloc, ix_sys_pda_transfer, ix_sys_alloc_assign, ix_cpi_signers, ix_spl_cpi, ix_log_all, ix_hash_all, ix_merkle_verify, ix_sys_create_prefund
 
 # ---------------------------------------------------------------------------
 # 0: std.assert new guards + std.input STD_PROGRAM_ID / STD_IX_DATA_LEN
@@ -185,7 +185,7 @@ ix_math_ops:
   ldxdw r7, [r2 + 10]
   ldxdw r8, [r2 + 18]
 
-  STD_SWITCH r9, math_invalid, m_add, m_sub, m_mul, m_div, m_rem, m_min, m_max, m_ceil_div, m_wmul, m_mul_div, m_mul_div_ceil
+  STD_SWITCH r9, math_invalid, m_add, m_sub, m_mul, m_div, m_rem, m_min, m_max, m_ceil_div, m_wmul, m_mul_div, m_mul_div_ceil, m_add_self, m_mul_self
 
 math_invalid:
   STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
@@ -238,6 +238,14 @@ m_mul_div:
 
 m_mul_div_ceil:
   STD_MUL_DIV_CEIL r6, r6, r7, r8, STD_ERR_ARITHMETIC_OVERFLOW
+  ja math_ret1
+
+m_add_self:
+  STD_CHECKED_ADD r6, r6, STD_ERR_ARITHMETIC_OVERFLOW
+  ja math_ret1
+
+m_mul_self:
+  STD_CHECKED_MUL r6, r6, STD_ERR_ARITHMETIC_OVERFLOW, r3
   ja math_ret1
 
 math_ret1:
@@ -324,12 +332,17 @@ ix_acct_realloc:
   STD_ACCT_SNAPSHOT_LEN r6, r3
   ldxb r9, [r2 + 1]
   ldxdw r7, [r2 + 2]
-  jne r9, 0, realloc_zero
+  jeq r9, 1, realloc_zero
+  jeq r9, 2, realloc_imm
   STD_ACCT_REALLOC r6, r7, STD_ERR_INVALID_ACCOUNT_DATA_REALLOC, r3
   mov64 r0, 0
   exit
 realloc_zero:
   STD_ACCT_REALLOC_ZERO r6, r7, STD_ERR_INVALID_ACCOUNT_DATA_REALLOC
+  mov64 r0, 0
+  exit
+realloc_imm:
+  STD_ACCT_REALLOC r6, 16, STD_ERR_INVALID_ACCOUNT_DATA_REALLOC, r3
   mov64 r0, 0
   exit
 
@@ -418,11 +431,12 @@ ix_cpi_signers:
 # ---------------------------------------------------------------------------
 ix_spl_cpi:
   ldxb r0, [r2 + 1]
-  jge r0, 5, spl_ata_setup
+  jeq r0, 5, spl_ata_setup
+  jeq r0, 6, spl_ata_setup
 
   STD_ACCTS_LOAD r3, r6, r7, r8, r9, r5
 
-  STD_SWITCH r0, spl_bad, spl_t, spl_tc, spl_mt, spl_burn, spl_close
+  STD_SWITCH r0, spl_bad, spl_t, spl_tc, spl_mt, spl_burn, spl_close, spl_bad, spl_bad, spl_approve, spl_revoke, spl_set_auth, spl_clear_auth, spl_mtc, spl_sync, spl_init3
 
 spl_bad:
   STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
@@ -434,7 +448,8 @@ spl_t:
 
 spl_tc:
   STD_STACK_RESET
-  STD_SPL_TRANSFER_CHECKED r6, r7, r8, r9, r5, 888, 6, 0, 0
+  mov64 r0, 6
+  STD_SPL_TRANSFER_CHECKED r6, r7, r8, r9, r5, 888, r0, 0, 0
   ja spl_read_ret
 
 spl_mt:
@@ -452,6 +467,46 @@ spl_close:
   STD_SPL_CLOSE_ACCOUNT r6, r7, r8, r5, 0, 0
   ja spl_read_ret
 
+spl_approve:
+  STD_STACK_RESET
+  STD_SPL_APPROVE r6, r7, r8, r5, 222, 0, 0
+  ja spl_read_ret
+
+spl_revoke:
+  STD_STACK_RESET
+  STD_SPL_REVOKE r6, r7, r5, 0, 0
+  ja spl_read_ret
+
+spl_set_auth:
+  STD_STACK_RESET
+  mov64 r4, r8
+  add64 r4, ACCT_KEY
+  STD_SPL_SET_AUTHORITY r6, r7, r5, SPL_AUTH_CLOSE_ACCOUNT, r4, 0, 0
+  ja spl_read_ret
+
+spl_clear_auth:
+  STD_STACK_RESET
+  STD_SPL_CLEAR_AUTHORITY r6, r7, r5, SPL_AUTH_CLOSE_ACCOUNT, 0, 0
+  ja spl_read_ret
+
+spl_mtc:
+  STD_STACK_RESET
+  mov64 r0, 9
+  STD_SPL_MINT_TO_CHECKED r6, r7, r8, r5, 333, r0, 0, 0
+  ja spl_read_ret
+
+spl_sync:
+  STD_STACK_RESET
+  STD_SPL_SYNC_NATIVE r6, r5
+  ja spl_read_ret
+
+spl_init3:
+  STD_STACK_RESET
+  mov64 r4, r8
+  add64 r4, ACCT_KEY
+  STD_SPL_INITIALIZE_ACCOUNT3 r6, r7, r4, r5
+  ja spl_read_ret
+
 spl_ata_setup:
   STD_ACCTS_LOAD r3, r6, r7, r8, r9, r5, r2, r1
 
@@ -461,12 +516,12 @@ spl_ata_setup:
 
 spl_ata_create:
   STD_STACK_RESET
-  STD_ATA_CREATE r6, r7, r8, r9, r5, r2, r1
+  STD_ATA_CREATE r6, r7, r8, r9, r5, r2, r1, 0, 0
   ja spl_read_ret
 
 spl_ata_idem:
   STD_STACK_RESET
-  STD_ATA_CREATE_IDEMPOTENT r6, r7, r8, r9, r5, r2, r1
+  STD_ATA_CREATE_IDEMPOTENT r6, r7, r8, r9, r5, r2, r1, 0, 0
 
 spl_read_ret:
   STD_STACK_RESET
@@ -562,5 +617,29 @@ ix_merkle_verify:
   mov64 r8, r2
   add64 r8, 66
   STD_MERKLE_VERIFY_SHA256 r6, r7, r8, r9, STD_ERR_INVALID_ARGUMENT
+  mov64 r0, 0
+  exit
+
+# ---------------------------------------------------------------------------
+# 17: std.cpi STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND (PDA or unsigned 0,0)
+# Accounts: [0] payer (w,s), [1] new_acct (w,s or PDA), [2] System program
+# Data: [disc=17, is_pda:u8, bump:u8, lamports:u64]
+# ---------------------------------------------------------------------------
+ix_sys_create_prefund:
+  mov64 r9, r5
+  STD_ACCTS_LOAD r3, r6, r7, r8
+  ldxb r4, [r2 + 1]
+  ldxb r5, [r2 + 2]
+  ldxdw r0, [r2 + 3]
+  jeq r4, 0, prefund_unsigned
+  STD_PDA_BEGIN r1, r2
+  STD_PDA_STAGE8 r2, 0, 0x616470, r3
+  STD_PDA_SEED_STAGED r1, 0, r2, 0, 3, r3
+  STD_PDA_SEED_BUMP r1, 16, r2, 8, r5, r3
+  STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND r6, r7, r8, r0, 48, r9, r1, 2
+  mov64 r0, 0
+  exit
+prefund_unsigned:
+  STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND r6, r7, r8, r0, 48, r9, 0, 0
   mov64 r0, 0
   exit

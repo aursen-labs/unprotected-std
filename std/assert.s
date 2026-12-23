@@ -1,5 +1,8 @@
 # std.assert — the checks that get skipped by hand and turn into audit
 # findings. Every macro exits with \err on failure. All of them clobber r0.
+#
+# WARNING: never pass `0` as \err — returning r0 = 0 signals SUCCESS to the
+# Solana runtime. For custom error 0, use STD_ERR_CUSTOM_ZERO from std.error.
 
 .use std.input
 .use std.error
@@ -73,8 +76,9 @@ std_require_mem32_ok_\@:
 
 # The 32 bytes at [\base + \disp] == the 32 bytes at register \expected?
 # Exit \err if not. Four u64 compares beats a sol_memcmp_ syscall here: no CU
-# for the call, no scratch slot for its result. \tmp is any register but r0.
-# Clobbers r0 and \tmp.
+# for the call, no scratch slot for its result.
+# Register rules: \base and \expected must not be r0; \tmp must be distinct
+# from r0, \base, and \expected. Clobbers r0 and \tmp.
 .macro STD_REQUIRE_MEM_EQ32 base, disp, expected, err, tmp
   ldxdw r0, [\base + \disp + 0]
   ldxdw \tmp, [\expected + 0]

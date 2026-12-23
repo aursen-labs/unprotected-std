@@ -49,9 +49,9 @@ jobs:
         id: sbpf
         with:
           path: ~/.cargo/bin/sbpf
-          key: sbpf-0.3.0-${{ runner.os }}
+          key: sbpf-0.3.4-${{ runner.os }}
       - name: Install sbpf
         if: steps.sbpf.outputs.cache-hit != 'true'
-        run: cargo install sbpf --locked --version 0.3.0
+        run: cargo install sbpf --locked --version 0.3.4
       - name: cargo test
         run: cargo test --workspace

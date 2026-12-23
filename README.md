@@ -65,8 +65,8 @@ Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 | `std.math` | Checked u64 arithmetic (`STD_CHECKED_ADD` / `_SUB` / `_MUL` / `_DIV` / `_REM`), `STD_MIN`, `STD_MAX`, overflow-safe `STD_CEIL_DIV`, `STD_WIDENING_MUL`, and exact 128-bit `STD_MUL_DIV` / `STD_MUL_DIV_CEIL`. |
 | `std.sysvar` | Struct offsets and stack-allocated syscall loaders for `Clock`, `Rent`, `EpochSchedule`, `LastRestartSlot`, generic `STD_SYSVAR_GET`, exact integer `STD_RENT_MIN_BALANCE`, and Instructions sysvar helpers (`STD_IX_SYSVAR_COUNT` / `_CURRENT_INDEX` / `_AT`). |
 | `std.account` | Direct program-owned account mutations: aliasing-safe zero-CPI `STD_LAMPORTS_TRANSFER`, atomic safe `STD_ACCT_CLOSE`, and `ACCT_ORIG_DATA_LEN`-tracked realloc (`STD_ACCT_SNAPSHOT_LEN` / `_ALL`, `STD_ACCT_REALLOC` / `_ZERO`). |
-| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, System CPIs (`STD_SYS_TRANSFER`, `STD_SYS_TRANSFER_SIGNED`, `STD_SYS_CREATE_ACCOUNT`, `STD_SYS_ALLOCATE`, `STD_SYS_ASSIGN`), incremental `STD_CPI_BEGIN` / `_PUSH` / `_INVOKE`, and `STD_CPI_SIGNERS_BEGIN` / `_PUSH` / `_PTR`. |
-| `std.spl` | SPL Token / Token-2022 account and mint layouts plus ready-made CPIs (`STD_SPL_TRANSFER`, `_TRANSFER_CHECKED`, `_MINT_TO`, `_BURN`, `_CLOSE_ACCOUNT`, `STD_ATA_CREATE`, `_IDEMPOTENT`). |
+| `std.cpi` | `AccountMeta` / `Instruction` / `AccountInfo` builders, System CPIs (`STD_SYS_TRANSFER`, `_TRANSFER_SIGNED`, `_CREATE_ACCOUNT`, `_CREATE_ACCOUNT_ALLOW_PREFUND`, `_ALLOCATE`, `_ASSIGN`), incremental `STD_CPI_BEGIN` / `_PUSH` / `_INVOKE` (with build-time push-count guard and automatic stack reuse), and `STD_CPI_SIGNERS_BEGIN` / `_PUSH` / `_PTR`. |
+| `std.spl` | SPL Token / Token-2022 account and mint layouts plus ready-made CPIs (`STD_SPL_TRANSFER`, `_TRANSFER_CHECKED`, `_APPROVE`, `_REVOKE`, `_SET_AUTHORITY`, `_CLEAR_AUTHORITY`, `_MINT_TO`, `_MINT_TO_CHECKED`, `_BURN`, `_CLOSE_ACCOUNT`, `_SYNC_NATIVE`, `_INITIALIZE_ACCOUNT3`, `STD_ATA_CREATE`, `_IDEMPOTENT`). |
 | `std.pda` | PDA seed array on the stack; `STD_PDA_CHECK` verifies against a stored bump via `sol_sha256` (~150 CU), `STD_PDA_FIND` finds the canonical bump at init (1500 CU syscall). |
 | `std.dispatch` | `STD_SWITCH`, variadic 1-byte `DISPATCH`, and 8-byte Anchor-style `DISPATCH8_BEGIN` / `_CASE` / `_END` — both pre-populating `r3` (SIMD-0449 account table) and `r5` (`program_id`) in O(1) CU. |
 | `std.stack` | `STD_STACK_ALLOC name, size` names an 8-aligned stack slot below std's reserved region (`[r10 - name]`); `STD_STACK_RESET` frees them all so the next handler reuses the bytes. |
@@ -93,15 +93,14 @@ entrypoint:
   DISPATCH ix_init, ix_update, ix_close
 ```
 
-## One upstream sbpf bug this hit
+## Examples
 
-**Macro arguments keep trailing comments.** `STD_ACCT_AT r7, r3, 1  # vault`
-passes `1  # vault` as `\idx`. Put comments on their own line above the
-invocation. A one-liner in `crates/assembler/src/preprocessor/`, present on
-every version including master.
+- `examples/vault` — SOL vault deposit (`DISPATCH`, `STD_ACCTS_LOAD`, `STD_SYS_TRANSFER`).
+- `examples/escrow` — full SPL Token Escrow (`Make`, `Take`, `Refund`) using `std.struct`, `std.sysvar`, `std.pda`, `std.cpi`, `std.spl`, `std.account`, and `std.assert`.
 
-(An earlier revision also described a macro-param prefix-substitution bug;
-it does not exist in any assembler version — params substitute by exact name.)
+## Upstream sbpf version note
+
+On `sbpf <= 0.3.0`, macro arguments keep trailing comments (`STD_ACCT_AT r7, r3, 1  # vault` passes `1  # vault` as `\idx`). Put comments on their own line above the invocation, or upgrade to `sbpf >= 0.3.4` (which CI pins).
 
 ## Not built yet
 

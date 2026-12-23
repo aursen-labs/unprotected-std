@@ -83,6 +83,7 @@ ix_sysvar_ix:
   STD_STACK_RESET
   STD_STACK_ALLOC IXS_OUT, 8
   STD_ACCT_AT r6, r3, 0
+  STD_REQUIRE_INSTRUCTIONS_SYSVAR r6, STD_ERR_INCORRECT_PROGRAM_ID, r4
   ldxb r7, [r2 + 1]
 
   STD_IX_SYSVAR_COUNT r3, r6
@@ -91,7 +92,7 @@ ix_sysvar_ix:
   STD_IX_SYSVAR_CURRENT_INDEX r3, r6, r4
   stxh [r10 - IXS_OUT + 2], r3
 
-  STD_IX_SYSVAR_AT r3, r6, r7, r4
+  STD_IX_SYSVAR_AT r3, r6, r7, STD_ERR_INVALID_ARGUMENT, r4
   ldxw r5, [r3 + 0]
   stxw [r10 - IXS_OUT + 4], r5
 

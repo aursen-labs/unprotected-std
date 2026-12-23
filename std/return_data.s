@@ -14,7 +14,11 @@
 
 # Read return data from the last CPI (or this invocation) into \dst_buf (up to
 # \max_len bytes) and write the 32-byte returning program id into \prog_id_out.
-# Leaves the actual return-data length in r0 (0 if none was set).
+#
+# Leaves the FULL return-data length in r0 (0 if none was set) — note that r0
+# may exceed \max_len when the data was truncated, so clamp r0 to \max_len
+# before copying or indexing, and always verify \prog_id_out against the
+# expected callee program ID.
 # Pass arguments outside r1-r3 (or already in r1, r2, r3). Clobbers r0-r5.
 .macro STD_GET_RETURN_DATA dst_buf, max_len, prog_id_out
   mov64 r1, \dst_buf

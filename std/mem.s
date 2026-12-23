@@ -64,8 +64,8 @@
   call sol_memset_
 .endm
 
-# out_reg <- i32 (sign-extended? loaded as u32: 0 means equal, nonzero means
-# unequal; signed difference in low 32 bits) from sol_memcmp_(s1, s2, len, &res).
+# out_reg <- u32 result of sol_memcmp_(s1, s2, len, &res): 0 means equal,
+# nonzero means unequal (signed i32 byte difference in the low 32 bits).
 # Allocates an 8-byte scratch slot on std.stack. Pass s1, s2, len outside r1-r4
 # (or in r1, r2, r3). Clobbers r0-r5.
 .macro STD_MEMCMP out_reg, s1, s2, len

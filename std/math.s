@@ -7,11 +7,12 @@
 .use std.assert : STD_FAIL
 
 # Unsigned checked add: \dst += \rhs, exiting \err on wraparound.
-# \dst and \rhs must be distinct registers (or \rhs a non-negative immediate
-# < 2^31). Clobbers r0 only on failure.
+# Safe even when \dst and \rhs are the same register, or \rhs is a non-negative
+# immediate < 2^31. Neither \dst nor \rhs may be r0. Clobbers r0.
 .macro STD_CHECKED_ADD dst, rhs, err
-  add64 \dst, \rhs
-  jge \dst, \rhs, std_checked_add_ok_\@
+  mov64 r0, \rhs
+  add64 \dst, r0
+  jge \dst, r0, std_checked_add_ok_\@
   STD_FAIL \err
 std_checked_add_ok_\@:
 .endm
@@ -27,10 +28,19 @@ std_checked_sub_ok_\@:
 .endm
 
 # Unsigned checked mul: \dst *= \rhs, exiting \err if the 128-bit product
-# exceeds u64::MAX. Checks (prod / rhs) == old_dst when rhs != 0.
-# \tmp must be distinct from \dst, \rhs, and r0. Clobbers r0 and \tmp.
+# exceeds u64::MAX. Safe even when \dst and \rhs are the same register
+# (squaring). \tmp must be distinct from \dst, \rhs, and r0. Clobbers r0 and
+# \tmp.
 .macro STD_CHECKED_MUL dst, rhs, err, tmp
   mov64 \tmp, \dst
+  jne \dst, \rhs, std_checked_mul_diff_\@
+  mul64 \dst, \tmp
+  jeq \tmp, 0, std_checked_mul_ok_\@
+  mov64 r0, \dst
+  div64 r0, \tmp
+  jeq r0, \tmp, std_checked_mul_ok_\@
+  STD_FAIL \err
+std_checked_mul_diff_\@:
   mul64 \dst, \rhs
   jeq \rhs, 0, std_checked_mul_ok_\@
   mov64 r0, \dst
