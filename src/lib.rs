@@ -9,14 +9,15 @@
 //! reaches, transitively and across modules. `.use std.cpi` with no list emits
 //! the module whole.
 //!
-//! Config symbols (`SBPF_VERSION`, `ABI`) come from `charybdis.toml` or the
-//! command line and are emitted as `.equ` and substituted into `.if`
+//! Config symbols (`SBPF_VERSION`, `ABI`) come from `charybdis.toml` (with
+//! `SBPF_VERSION` overridden by `-a`/`--arch`) and are emitted as `.equ` and
+//! substituted into `.if`
 //! conditions, because the upstream `.if` evaluator takes number literals only.
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::PathBuf,
 };
 
@@ -41,6 +42,10 @@ pub fn expand(
         load,
         defines,
         emitted: BTreeMap::new(),
+        requested: BTreeMap::new(),
+        visited_all: BTreeSet::new(),
+        defined_by: BTreeMap::new(),
+        active_section: ".text".to_string(),
         out,
     };
     expander.module(src, "<input>", "<input>", None, &BTreeSet::new())?;
@@ -49,9 +54,15 @@ pub fn expand(
 
 /// Module loader: the filesystem first, then the compiled-in `std/`, so a
 /// project vendors nothing but can still override `std/cpi.s` locally.
+/// Only falls back to built-in modules when no local file exists; I/O errors
+/// on an existing local file are surfaced.
 pub fn modules(paths: Vec<PathBuf>) -> impl Fn(&str) -> Result<String> {
-    let files = fs_modules(paths);
-    move |module: &str| files(module).or_else(|e| builtin(module).map(str::to_string).ok_or(e))
+    move |module: &str| match read_fs_module(&paths, module)? {
+        Some(src) => Ok(src),
+        None => builtin(module)
+            .map(str::to_string)
+            .ok_or_else(|| not_found_error(&paths, module)),
+    }
 }
 
 /// The standard library, baked into the binary.
@@ -61,11 +72,21 @@ pub fn builtin(module: &str) -> Option<&'static str> {
         "std.input" => include_str!("../std/input.s"),
         "std.error" => include_str!("../std/error.s"),
         "std.assert" => include_str!("../std/assert.s"),
+        "std.ids" => include_str!("../std/ids.s"),
+        "std.struct" => include_str!("../std/struct.s"),
+        "std.mem" => include_str!("../std/mem.s"),
+        "std.math" => include_str!("../std/math.s"),
+        "std.sysvar" => include_str!("../std/sysvar.s"),
+        "std.account" => include_str!("../std/account.s"),
         "std.cpi" => include_str!("../std/cpi.s"),
+        "std.spl" => include_str!("../std/spl.s"),
         "std.pda" => include_str!("../std/pda.s"),
         "std.dispatch" => include_str!("../std/dispatch.s"),
         "std.str" => include_str!("../std/str.s"),
         "std.stack" => include_str!("../std/stack.s"),
+        "std.log" => include_str!("../std/log.s"),
+        "std.return_data" => include_str!("../std/return_data.s"),
+        "std.hash" => include_str!("../std/hash.s"),
         _ => return None,
     })
 }
@@ -73,22 +94,33 @@ pub fn builtin(module: &str) -> Option<&'static str> {
 /// Resolve `std.cpi` to `<dir>/std/cpi.s`, first hit in `paths` wins.
 pub fn fs_modules(paths: Vec<PathBuf>) -> impl Fn(&str) -> Result<String> {
     move |module: &str| {
-        let relative = format!("{}.s", module.replace('.', "/"));
-        paths
-            .iter()
-            .map(|dir| dir.join(&relative))
-            .find_map(|path| fs::read_to_string(path).ok())
-            .ok_or_else(|| {
-                let tried: Vec<String> = paths
-                    .iter()
-                    .map(|dir| dir.join(&relative).display().to_string())
-                    .collect();
-                if tried.is_empty() {
-                    format!("module `{module}` not found")
-                } else {
-                    format!("module `{module}` not found (tried {})", tried.join(", "))
-                }
-            })
+        read_fs_module(&paths, module)?.ok_or_else(|| not_found_error(&paths, module))
+    }
+}
+
+fn read_fs_module(paths: &[PathBuf], module: &str) -> Result<Option<String>> {
+    let relative = format!("{}.s", module.replace('.', "/"));
+    for dir in paths {
+        let path = dir.join(&relative);
+        match fs::read_to_string(&path) {
+            Ok(text) => return Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(None)
+}
+
+fn not_found_error(paths: &[PathBuf], module: &str) -> String {
+    let relative = format!("{}.s", module.replace('.', "/"));
+    let tried: Vec<String> = paths
+        .iter()
+        .map(|dir| dir.join(&relative).display().to_string())
+        .collect();
+    if tried.is_empty() {
+        format!("module `{module}` not found")
+    } else {
+        format!("module `{module}` not found (tried {})", tried.join(", "))
     }
 }
 
@@ -139,9 +171,17 @@ fn is_ident(s: &str) -> bool {
 struct Expander<'a> {
     load: &'a dyn Fn(&str) -> Result<String>,
     defines: &'a BTreeMap<String, i64>,
-    /// Module -> the definitions already written out. A repeat `.use` emits
-    /// only what it adds, which doubles as the include guard.
+    /// Module -> definitions already written out.
     emitted: BTreeMap<String, BTreeSet<String>>,
+    /// Module -> requested names already propagated through it (handles
+    /// pass-through modules like `std.lib` that emit nothing themselves).
+    requested: BTreeMap<String, BTreeSet<String>>,
+    /// Modules already expanded whole (`want == None`).
+    visited_all: BTreeSet<String>,
+    /// Emitted symbol name -> owning module, to catch cross-module collisions.
+    defined_by: BTreeMap<String, String>,
+    /// Active assembler section in `out`.
+    active_section: String,
     out: String,
 }
 
@@ -157,21 +197,59 @@ impl Expander<'_> {
         want: Option<&BTreeSet<String>>,
         extra: &BTreeSet<String>,
     ) -> Result<()> {
+        if self.visited_all.contains(module) {
+            return Ok(());
+        }
         let items = split_items(src);
         let keep: BTreeSet<String> = match want {
             Some(want) => needed(&items, want),
-            None => items.iter().filter_map(|item| item.name.clone()).collect(),
+            None => items
+                .iter()
+                .flat_map(|item| item.names.iter().cloned())
+                .collect(),
         };
         let first = !self.emitted.contains_key(module);
         let done = self.emitted.entry(module.to_string()).or_default();
         let fresh: BTreeSet<String> = keep.difference(done).cloned().collect();
         done.extend(keep);
-        if !first && fresh.is_empty() {
+
+        let new_reqs = match want {
+            Some(w) => {
+                let req = self.requested.entry(module.to_string()).or_default();
+                let diff: BTreeSet<String> = w.difference(req).cloned().collect();
+                req.extend(w.iter().cloned());
+                diff
+            }
+            None => {
+                self.visited_all.insert(module.to_string());
+                BTreeSet::new()
+            }
+        };
+
+        if !first && fresh.is_empty() && new_reqs.is_empty() && want.is_some() {
             return Ok(());
         }
-        let keeps = |item: &Item| match &item.name {
-            Some(name) => fresh.contains(name),
-            None => first,
+
+        // Check cross-module symbol collisions before emitting.
+        for name in &fresh {
+            if let Some(prev) = self.defined_by.get(name)
+                && prev != module
+            {
+                return Err(format!(
+                    "{origin}: symbol `{name}` is already defined by `{prev}`"
+                ));
+            }
+        }
+        for name in &fresh {
+            self.defined_by.insert(name.clone(), module.to_string());
+        }
+
+        let keeps = |item: &Item| {
+            if item.names.is_empty() {
+                first
+            } else {
+                item.names.iter().any(|n| fresh.contains(n))
+            }
         };
 
         // Anything the kept code names, resolved or not — whatever this module
@@ -187,10 +265,21 @@ impl Expander<'_> {
 
         for item in &items {
             let emit = keeps(item);
+            if emit
+                && let Some(sec) = &item.section
+                && *sec != self.active_section
+            {
+                self.out.push_str(sec);
+                self.out.push('\n');
+                self.active_section = sec.clone();
+            }
             for (n, line) in item.text.lines().enumerate() {
                 let trimmed = line.trim();
                 if !is_use(trimmed) {
                     if emit {
+                        if let Some(sec) = section_directive(trimmed) {
+                            self.active_section = sec.to_string();
+                        }
                         self.out.push_str(&substitute(line, self.defines));
                         self.out.push('\n');
                     }
@@ -199,7 +288,7 @@ impl Expander<'_> {
                 // A `.use` inside a dropped definition is dropped with it. One
                 // in the preamble runs even on a repeat visit, because this
                 // visit may need more from the child than the last one did.
-                if !emit && item.name.is_some() {
+                if !emit && !item.names.is_empty() {
                     continue;
                 }
 
@@ -210,7 +299,7 @@ impl Expander<'_> {
                     module_path(child).ok_or_else(|| format!("{at}: bad module name `{child}`"))?;
                 let source = (self.load)(child).map_err(|e| format!("{at}: {e}"))?;
                 if let Some(names) = &imports {
-                    let exported = exports(&source);
+                    let exported = self.exports_transitive(&source, child)?;
                     for name in names {
                         if !exported.contains(*name) {
                             return Err(format!(
@@ -220,29 +309,78 @@ impl Expander<'_> {
                     }
                 }
 
-                // No import list and nothing pruned above: take the module
-                // whole. Otherwise keep the listed names plus the unresolved
-                // ones inherited from here up.
-                let child_want = (imports.is_some() || want.is_some()).then(|| {
-                    let mut want = extra.clone();
-                    want.extend(imports.iter().flatten().map(ToString::to_string));
-                    want
-                });
+                // Explicit import list: restrict to the listed names (plus
+                // their own transitive dependencies inside `child`).
+                // Unqualified `.use` inside a pruned module: forward the
+                // caller's wanted names and referenced words so re-exports
+                // (like `std.lib`) and transitive dependencies resolve.
+                let child_want = match &imports {
+                    Some(names) => Some(names.iter().map(|s| (*s).to_string()).collect()),
+                    None => want.map(|w| {
+                        let mut child_w = extra.clone();
+                        child_w.extend(w.iter().cloned());
+                        child_w
+                    }),
+                };
+                let saved_section = self.active_section.clone();
                 if emit {
                     self.out.push_str(&format!("# --- .use {child} ({path})\n"));
                 }
                 self.module(&source, &path, child, child_want.as_ref(), &extra)?;
+                if self.active_section != saved_section {
+                    self.out.push_str(&saved_section);
+                    self.out.push('\n');
+                    self.active_section = saved_section;
+                }
             }
         }
         Ok(())
     }
+
+    /// Exports of `src` plus any symbols re-exported through its preamble
+    /// `.use` directives (so `.use std.lib : STD_SYS_TRANSFER` works).
+    fn exports_transitive(&self, src: &str, module: &str) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::from([module.to_string()]);
+        self.collect_exports(src, &mut seen)
+    }
+
+    fn collect_exports(&self, src: &str, seen: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut names = exports(src);
+        for item in split_items(src) {
+            if !item.names.is_empty() {
+                continue;
+            }
+            for line in item.text.lines() {
+                let trimmed = line.trim();
+                if !is_use(trimmed) {
+                    continue;
+                }
+                let Some((child, imports)) = parse_use(trimmed) else {
+                    continue;
+                };
+                match imports {
+                    Some(list) => names.extend(list.into_iter().map(str::to_string)),
+                    None => {
+                        if seen.insert(child.to_string())
+                            && let Ok(child_src) = (self.load)(child)
+                        {
+                            names.extend(self.collect_exports(&child_src, seen)?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
 }
 
-/// A definition with the comment block above it, or — when `name` is `None` —
-/// lines that belong to no definition (file header, `.use`, loose directives)
-/// and so go to every importer.
+/// A definition (or `.if ... .endif` block / function body) with its leading
+/// comment block, or — when `names` is empty — preamble lines (`.use`, file
+/// header, loose directives).
 struct Item {
-    name: Option<String>,
+    names: BTreeSet<String>,
+    /// Active section directive for label/function items (e.g. `.text`, `.rodata`).
+    section: Option<String>,
     text: String,
     /// 1-based line of `text`'s first line in the source, for error messages.
     start: usize,
@@ -254,42 +392,205 @@ enum Def {
     Label,
 }
 
+/// Strip `# ...` comment from a line, respecting double-quoted strings.
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn section_directive(trimmed: &str) -> Option<&str> {
+    let code = strip_comment(trimmed).trim();
+    if matches!(code, ".text" | ".rodata" | ".data" | ".bss") || code.starts_with(".section") {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn is_if_start(trimmed: &str) -> bool {
+    let code = strip_comment(trimmed).trim();
+    code.starts_with(".if")
+        && code
+            .as_bytes()
+            .get(3)
+            .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_alphabetic())
+}
+
+fn is_endif(trimmed: &str) -> bool {
+    strip_comment(trimmed).trim() == ".endif"
+}
+
+fn is_endm(trimmed: &str) -> bool {
+    strip_comment(trimmed).trim() == ".endm"
+}
+
+fn is_globl(trimmed: &str) -> bool {
+    let code = strip_comment(trimmed).trim();
+    code.strip_prefix(".globl")
+        .or_else(|| code.strip_prefix(".global"))
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+fn is_terminator(trimmed: &str) -> bool {
+    let code = strip_comment(trimmed).trim();
+    code == "exit" || code.starts_with("ja ") || code.starts_with("ja\t")
+}
+
 /// The definition a line opens, if it opens one.
 fn def(trimmed: &str) -> Option<(String, Def)> {
-    let (name, kind) = if let Some(rest) = trimmed.strip_prefix(".macro ") {
+    let code = strip_comment(trimmed).trim();
+    let (name, kind) = if let Some(rest) = code
+        .strip_prefix(".macro")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
         (rest.split_whitespace().next()?, Def::Macro)
-    } else if let Some(rest) = trimmed.strip_prefix(".equ ") {
+    } else if let Some(rest) = code
+        .strip_prefix(".equ")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
         (rest.split(',').next()?.trim(), Def::Equ)
     } else {
-        (trimmed.split_once(':')?.0, Def::Label)
+        (code.split_once(':')?.0.trim(), Def::Label)
     };
     is_ident(name).then(|| (name.to_string(), kind))
 }
 
-/// Cut a module into individually droppable pieces. A `.macro` runs to
-/// `.endm`, an `.equ` is one line, a label runs to the next definition.
+/// Cut a module into individually droppable pieces:
+/// - `.macro ... .endm` is one item
+/// - `.equ` is one item
+/// - `.if ... .endif` (including nested `.if`s) is one item exporting every
+///   definition inside it so guarded branches are never split
+/// - a `.text` function label stays grouped with its internal sub-labels until
+///   an explicit `.globl`, section switch, `.macro`, `.equ`, `.if`, or a label
+///   following an `exit`/`ja` terminator
+/// - section directives close open label items and record the active section
 fn split_items(src: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut pending = String::new();
     let mut pending_start = 1;
     let mut open: Option<Item> = None;
+    let mut open_is_label = false;
+    let mut open_ended = false;
     let mut in_macro = false;
+    let mut if_depth = 0usize;
+    let mut cur_section = ".text".to_string();
 
     for (n, line) in src.lines().enumerate() {
         let trimmed = line.trim();
+        let code = strip_comment(trimmed).trim();
+
         if in_macro {
             let item = open.as_mut().expect("a macro is open");
             item.text.push_str(line);
             item.text.push('\n');
-            if trimmed == ".endm" {
+            if is_endm(trimmed) {
                 items.extend(open.take());
                 in_macro = false;
             }
             continue;
         }
+
+        if if_depth > 0 {
+            let item = open.as_mut().expect("an .if block is open");
+            item.text.push_str(line);
+            item.text.push('\n');
+            if let Some((name, _)) = def(trimmed) {
+                item.names.insert(name);
+            }
+            if is_if_start(trimmed) {
+                if_depth += 1;
+            } else if is_endif(trimmed) {
+                if_depth -= 1;
+                if if_depth == 0 {
+                    items.extend(open.take());
+                }
+            }
+            continue;
+        }
+
+        if is_if_start(trimmed) {
+            items.extend(open.take());
+            open_is_label = false;
+            open_ended = false;
+            let start = if pending.is_empty() {
+                n + 1
+            } else {
+                pending_start
+            };
+            let mut text = std::mem::take(&mut pending);
+            text.push_str(line);
+            text.push('\n');
+            open = Some(Item {
+                names: BTreeSet::new(),
+                section: None,
+                text,
+                start,
+            });
+            if_depth = 1;
+            continue;
+        }
+
+        if let Some(sec) = section_directive(trimmed) {
+            items.extend(open.take());
+            open_is_label = false;
+            open_ended = false;
+            cur_section = sec.to_string();
+            if pending.is_empty() {
+                pending_start = n + 1;
+            }
+            pending.push_str(line);
+            pending.push('\n');
+            items.push(Item {
+                names: BTreeSet::new(),
+                section: None,
+                text: std::mem::take(&mut pending),
+                start: pending_start,
+            });
+            continue;
+        }
+
+        if is_globl(trimmed) {
+            items.extend(open.take());
+            open_is_label = false;
+            open_ended = false;
+            if pending.is_empty() {
+                pending_start = n + 1;
+            }
+            pending.push_str(line);
+            pending.push('\n');
+            continue;
+        }
+
         match def(trimmed) {
+            Some((name, Def::Label)) if open_is_label && cur_section == ".text" && !open_ended => {
+                // Internal fallthrough label belonging to the currently open
+                // `.text` function: keep it in the same item so pruning never
+                // truncates a function body.
+                let item = open.as_mut().expect("label item is open");
+                item.names.insert(name);
+                item.text.push_str(line);
+                item.text.push('\n');
+            }
             Some((name, kind)) => {
                 items.extend(open.take());
+                open_is_label = false;
+                open_ended = false;
                 let start = if pending.is_empty() {
                     n + 1
                 } else {
@@ -298,8 +599,12 @@ fn split_items(src: &str) -> Vec<Item> {
                 let mut text = std::mem::take(&mut pending);
                 text.push_str(line);
                 text.push('\n');
+                let mut names = BTreeSet::new();
+                names.insert(name);
+                let section = matches!(kind, Def::Label).then(|| cur_section.clone());
                 let item = Item {
-                    name: Some(name),
+                    names,
+                    section,
                     text,
                     start,
                 };
@@ -309,7 +614,10 @@ fn split_items(src: &str) -> Vec<Item> {
                         open = Some(item);
                         in_macro = true;
                     }
-                    Def::Label => open = Some(item),
+                    Def::Label => {
+                        open = Some(item);
+                        open_is_label = true;
+                    }
                 }
             }
             // Inside a label body, or a comment waiting for the definition it
@@ -319,6 +627,9 @@ fn split_items(src: &str) -> Vec<Item> {
                 Some(item) => {
                     item.text.push_str(line);
                     item.text.push('\n');
+                    if open_is_label && !code.is_empty() {
+                        open_ended = is_terminator(trimmed);
+                    }
                 }
                 None => {
                     if pending.is_empty() {
@@ -328,7 +639,8 @@ fn split_items(src: &str) -> Vec<Item> {
                     pending.push('\n');
                     if !trimmed.is_empty() && !trimmed.starts_with('#') {
                         items.push(Item {
-                            name: None,
+                            names: BTreeSet::new(),
+                            section: None,
                             text: std::mem::take(&mut pending),
                             start: pending_start,
                         });
@@ -340,7 +652,8 @@ fn split_items(src: &str) -> Vec<Item> {
     items.extend(open);
     if !pending.is_empty() {
         items.push(Item {
-            name: None,
+            names: BTreeSet::new(),
+            section: None,
             text: pending,
             start: pending_start,
         });
@@ -352,7 +665,7 @@ fn split_items(src: &str) -> Vec<Item> {
 /// line naming a macro does not drag it in.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
-        .filter_map(|line| line.split('#').next())
+        .map(strip_comment)
         .flat_map(|code| code.split(|c: char| !(c.is_alphanumeric() || c == '_')))
         .filter(|word| is_ident(word))
 }
@@ -363,20 +676,39 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 /// ponytail: fixpoint over a Vec, O(items² · words). Modules are ~100 lines;
 /// index by name if one ever isn't.
 fn needed(items: &[Item], want: &BTreeSet<String>) -> BTreeSet<String> {
-    let names: BTreeSet<&str> = items.iter().filter_map(|i| i.name.as_deref()).collect();
+    let names: BTreeSet<&str> = items
+        .iter()
+        .flat_map(|i| i.names.iter().map(String::as_str))
+        .collect();
     let mut keep: BTreeSet<String> = want
         .iter()
         .filter(|want| names.contains(want.as_str()))
         .cloned()
         .collect();
+    // Selecting any name in a multi-name item (e.g. an `.if` block or a
+    // function with internal labels) selects all names in that item.
+    for item in items {
+        if item.names.iter().any(|n| keep.contains(n)) {
+            keep.extend(item.names.iter().cloned());
+        }
+    }
     loop {
-        let grown: BTreeSet<String> = items
+        let mut grown: BTreeSet<String> = items
             .iter()
-            .filter(|item| item.name.as_deref().is_some_and(|n| keep.contains(n)))
+            .filter(|item| item.names.iter().any(|n| keep.contains(n)))
             .flat_map(|item| words(&item.text))
             .filter(|word| names.contains(word) && !keep.contains(*word))
             .map(str::to_string)
             .collect();
+        for item in items {
+            if item.names.iter().any(|n| grown.contains(n)) {
+                for n in &item.names {
+                    if !keep.contains(n) {
+                        grown.insert(n.clone());
+                    }
+                }
+            }
+        }
         if grown.is_empty() {
             return keep;
         }
@@ -424,21 +756,21 @@ fn module_path(module: &str) -> Option<String> {
 /// Names a module defines: `.macro`, `.equ`, and labels. Derived from the
 /// source rather than an exports manifest — nobody maintains two lists.
 pub fn exports(src: &str) -> BTreeSet<String> {
-    split_items(src)
-        .into_iter()
-        .filter_map(|i| i.name)
-        .collect()
+    split_items(src).into_iter().flat_map(|i| i.names).collect()
 }
 
 /// Replace define names with their values, on `.if` lines only — upstream
-/// `.if` evaluates number literals and nothing else. Narrow on purpose:
-/// rewriting every line would clobber labels that share a name.
+/// `.if` evaluates number literals and nothing else. Skips identifiers
+/// preceded by `\` (macro parameters like `\ABI`) and trailing `#` comments.
 fn substitute<'a>(line: &'a str, defines: &BTreeMap<String, i64>) -> Cow<'a, str> {
     if defines.is_empty() || !line.trim_start().starts_with(".if") {
         return Cow::Borrowed(line);
     }
+    let code = strip_comment(line);
+    let comment = &line[code.len()..];
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    let mut rest = code;
+    let mut prev_backslash = false;
     while !rest.is_empty() {
         let end = match rest.find(|c: char| !(c.is_alphanumeric() || c == '_')) {
             Some(0) => rest.chars().next().map_or(1, char::len_utf8),
@@ -446,12 +778,15 @@ fn substitute<'a>(line: &'a str, defines: &BTreeMap<String, i64>) -> Cow<'a, str
             None => rest.len(),
         };
         let (word, tail) = rest.split_at(end);
-        match defines.get(word) {
-            Some(value) => out.push_str(&value.to_string()),
-            None => out.push_str(word),
+        if !prev_backslash && let Some(value) = defines.get(word) {
+            out.push_str(&value.to_string());
+        } else {
+            out.push_str(word);
         }
+        prev_backslash = word == "\\";
         rest = tail;
     }
+    out.push_str(comment);
     Cow::Owned(out)
 }
 
@@ -525,13 +860,32 @@ mod tests {
     fn std_library_resolves() {
         let out = expand(".use std.lib\n", &crate::modules(vec![]), &BTreeMap::new()).unwrap();
         for name in [
-            ".macro STD_ACCT_NEXT ",
+            ".macro STD_ACCTS_LOAD ",
+            ".macro STD_PROGRAM_ID ",
             ".macro STD_REQUIRE_SIGNER ",
+            ".macro STD_IS_OWNED_BY ",
             ".macro STD_SYS_TRANSFER ",
+            ".macro STD_SYS_TRANSFER_SIGNED ",
             ".macro STD_SYS_CREATE_ACCOUNT ",
+            ".macro STD_SYS_ALLOCATE ",
+            ".macro STD_SYS_ASSIGN ",
+            ".macro STD_CPI_SIGNERS_BEGIN ",
             ".macro STD_PDA_CHECK ",
             ".macro DISPATCH ",
+            ".macro DISPATCH8_BEGIN",
             ".equ STD_ERR_INCORRECT_AUTHORITY,",
+            ".equ ID_TOKEN_0,",
+            ".macro STD_STRUCT_BEGIN",
+            ".macro STD_MEMCPY32 ",
+            ".macro STD_MUL_DIV ",
+            ".macro STD_SYSVAR_RENT ",
+            ".macro STD_RENT_MIN_BALANCE ",
+            ".macro STD_ACCT_CLOSE ",
+            ".macro STD_SPL_TRANSFER ",
+            ".macro STD_ATA_CREATE_IDEMPOTENT ",
+            ".macro STD_LOG_STR ",
+            ".macro STD_SET_RETURN_DATA ",
+            ".macro STD_MERKLE_VERIFY_SHA256 ",
         ] {
             assert!(out.contains(name), "missing {name}");
         }
@@ -552,8 +906,7 @@ mod tests {
             "STD_CPI_META",     // called by STD_SYS_TRANSFER
             "STD_SYS_TRANSFER", // named by its body
             "ACCT_KEY",         // reached through std.cpi -> std.input
-            "STD_ACCT_NEXT",
-            "MAX_GROWTH", // reached through STD_ACCT_NEXT
+            "ACCT_DATA_LEN",    // reached through STD_CPI_INFO
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
         }
@@ -561,8 +914,8 @@ mod tests {
             ".equ STD_CPI_FRAME,",
             ".equ CPI_META_SIZE,",
             ".equ INPUT_NUM_ACCOUNTS,",
-            ".macro STD_ACCT_NTH ",
-            ".macro STD_IX_DATA ",
+            ".macro STD_ACCT_TABLE ",
+            ".macro STD_ACCTS_LOAD ",
         ] {
             assert!(!out.contains(name), "kept unused {name}\n{out}");
         }
@@ -595,7 +948,7 @@ mod tests {
             ".macro STD_PDA_FIND ",
             ".macro STD_REQUIRE_SIGNER ",
             ".macro STD_REQUIRE_MEM32 ",
-            ".macro STD_ACCT_NEXT ",
+            ".macro STD_ACCTS_LOAD ",
             ".equ STD_PDA_BUMP,",
             ".equ STD_PDA_SEEDS,",
         ] {
@@ -603,16 +956,21 @@ mod tests {
         }
     }
 
-    /// Dispatch exposes two variadic operations, DISPATCH and STD_SWITCH.
-    /// Selecting DISPATCH pulls in the standard InvalidInstructionData
-    /// failure path but not the switch, and no input walk: the instruction
-    /// data pointer comes from r2 (SIMD-0321).
+    /// Dispatch exposes variadic 1-byte DISPATCH, STD_SWITCH, and 8-byte
+    /// DISPATCH8_*. Selecting DISPATCH pulls in the standard
+    /// InvalidInstructionData failure path and nothing else.
     #[test]
     fn dispatch_is_a_single_one_byte_operation() {
         let source = builtin("std.dispatch").unwrap();
         assert_eq!(
             exports(source),
-            BTreeSet::from(["DISPATCH".to_string(), "STD_SWITCH".to_string()])
+            BTreeSet::from([
+                "DISPATCH".to_string(),
+                "DISPATCH8_BEGIN".to_string(),
+                "DISPATCH8_CASE".to_string(),
+                "DISPATCH8_END".to_string(),
+                "STD_SWITCH".to_string(),
+            ])
         );
         assert!(source.contains("instructions:vararg"), "{source}");
         assert!(source.contains("targets:vararg"), "{source}");
@@ -625,6 +983,7 @@ mod tests {
         )
         .unwrap();
         assert!(!out.contains(".macro STD_SWITCH "), "{out}");
+        assert!(!out.contains(".macro DISPATCH8_BEGIN"), "{out}");
         for name in [
             ".macro DISPATCH ",
             ".macro STD_FAIL ",
@@ -640,6 +999,52 @@ mod tests {
         ] {
             assert!(!out.contains(old), "kept old dispatch API {old}\n{out}");
         }
+    }
+
+    #[test]
+    fn new_modules_prune_selectively() {
+        let out = expand(
+            ".use std.math : STD_CHECKED_ADD\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_CHECKED_ADD "), "{out}");
+        assert!(out.contains(".macro STD_FAIL "), "{out}");
+        assert!(!out.contains(".macro STD_MUL_DIV "), "{out}");
+
+        let out = expand(
+            ".use std.spl : STD_SPL_TRANSFER\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_SPL_TRANSFER "), "{out}");
+        assert!(out.contains(".macro STD_CPI_BEGIN "), "{out}");
+        assert!(out.contains(".equ SPL_IX_TRANSFER,"), "{out}");
+        assert!(!out.contains(".macro STD_ATA_CREATE "), "{out}");
+
+        let out = expand(
+            ".use std.hash : STD_MERKLE_VERIFY_SHA256\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_MERKLE_VERIFY_SHA256 "), "{out}");
+        assert!(out.contains(".macro STD_MEMCPY32 "), "{out}");
+        assert!(out.contains(".macro STD_REQUIRE_MEM_EQ32 "), "{out}");
+        assert!(!out.contains(".macro STD_BLAKE3 "), "{out}");
+
+        let out = expand(
+            ".use std.sysvar : STD_SYSVAR_RENT, STD_RENT_MIN_BALANCE\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_SYSVAR_RENT "), "{out}");
+        assert!(out.contains(".macro STD_RENT_MIN_BALANCE "), "{out}");
+        assert!(out.contains(".equ RENT_STORAGE_OVERHEAD,"), "{out}");
+        assert!(!out.contains(".macro STD_SYSVAR_CLOCK "), "{out}");
     }
 
     #[test]
@@ -681,7 +1086,7 @@ mod tests {
         for name in [
             ".macro STD_STACK_ALLOC ",
             ".macro STD_CPI_INFO ",
-            ".macro STD_ACCT_NEXT ",
+            ".equ ACCT_DATA_LEN,",
             ".equ CPI_INFO_SIZE,",
         ] {
             assert!(out.contains(name), "missing {name}\n{out}");
@@ -710,5 +1115,123 @@ mod tests {
             names.iter().map(String::as_str).collect::<Vec<_>>(),
             ["BAR", "baz", "foo"]
         );
+    }
+
+    #[test]
+    fn substitute_preserves_macro_parameter_names() {
+        let defines = BTreeMap::from([("ABI".to_string(), 1)]);
+        let src = ".macro m ABI\n.if \\ABI == 1\n.if ABI == 1\n# ABI stays in comment\n.endif\n.endif\n.endm\n";
+        let out = expand(src, &modules(&[]), &defines).unwrap();
+        assert!(out.contains(".if \\ABI == 1"), "{out}");
+        assert!(out.contains(".if 1 == 1"), "{out}");
+        assert!(out.contains("# ABI stays in comment"), "{out}");
+    }
+
+    #[test]
+    fn selective_import_keeps_if_guards_on_repeat() {
+        let load = modules(&[(
+            "m",
+            ".equ Y, 9\n.if SBPF_VERSION == 3\n.equ X, 3\n.else\n.equ X, 0\n.endif\n",
+        )]);
+        let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
+        let out = expand(".use m : Y\n.use m : X\n", &load, &defines).unwrap();
+        assert!(out.contains(".if 3 == 3"), "{out}");
+        assert!(out.contains(".else"), "{out}");
+        assert!(out.contains(".endif"), "{out}");
+        assert!(out.contains(".equ X, 3"), "{out}");
+    }
+
+    #[test]
+    fn selective_import_keeps_function_fallthrough_labels() {
+        let load = modules(&[(
+            "m",
+            ".text\n.globl helper\nhelper:\n  mov64 r0, 0\nhelper_loop:\n  add64 r0, 1\n  jlt r0, 5, helper_loop\n  exit\n.globl other\nother:\n  mov64 r0, 1\n  exit\n",
+        )]);
+        let out = expand(".use m : helper\n", &load, &BTreeMap::new()).unwrap();
+        assert!(out.contains("helper:"), "{out}");
+        assert!(out.contains("helper_loop:"), "{out}");
+        assert!(out.contains("jlt r0, 5, helper_loop"), "{out}");
+        assert!(!out.contains("other:"), "{out}");
+    }
+
+    #[test]
+    fn selective_import_preserves_text_section_after_rodata() {
+        let load = modules(&[(
+            "m",
+            ".rodata\nmsg:\n  .ascii \"hi\"\n.text\n.globl fn_a\nfn_a:\n  mov64 r0, 0\n  exit\n",
+        )]);
+        let out = expand(".use m : fn_a\n", &load, &BTreeMap::new()).unwrap();
+        assert!(out.contains(".text"), "{out}");
+        assert!(out.contains("fn_a:"), "{out}");
+        assert!(!out.contains("msg:"), "{out}");
+    }
+
+    #[test]
+    fn repeat_selective_import_through_passthrough_module() {
+        let load = modules(&[
+            ("mid", ".use leaf\n"),
+            ("leaf", ".equ X, 1\n.equ Y, 2\n.equ Z, 3\n"),
+        ]);
+        let out = expand(".use mid : X\n.use mid : Y\n", &load, &BTreeMap::new()).unwrap();
+        assert!(out.contains(".equ X, 1"), "{out}");
+        assert!(out.contains(".equ Y, 2"), "{out}");
+        assert!(!out.contains(".equ Z, 3"), "{out}");
+    }
+
+    #[test]
+    fn selective_import_resolves_reexports_from_std_lib() {
+        let out = expand(
+            ".use std.lib : STD_SYS_TRANSFER\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_SYS_TRANSFER "), "{out}");
+        assert!(!out.contains(".macro STD_SYSVAR_CLOCK "), "{out}");
+    }
+
+    #[test]
+    fn selective_import_enforces_explicit_list() {
+        let out = expand(
+            ".use std.error : STD_ERR_MISSING_REQUIRED_SIGNATURES\n  mov64 r0, STD_ERR_IMMUTABLE\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(".equ STD_ERR_MISSING_REQUIRED_SIGNATURES,"),
+            "{out}"
+        );
+        assert!(!out.contains(".equ STD_ERR_IMMUTABLE,"), "{out}");
+    }
+
+    #[test]
+    fn cross_module_symbol_collision_errors() {
+        let load = modules(&[("a", ".equ DUP, 1\n"), ("b", ".equ DUP, 2\n")]);
+        let err = expand(".use a\n.use b\n", &load, &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("DUP") && err.contains("a") && err.contains("b"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parsing_handles_endm_comments_and_tabbed_equ() {
+        let src = ".macro foo\n  mov64 r0, 0\n.endm # done\n.equ\tBAR, 42\n";
+        let names = exports(src);
+        assert!(names.contains("foo"), "{names:?}");
+        assert!(names.contains("BAR"), "{names:?}");
+    }
+
+    #[test]
+    fn modules_surfaces_non_not_found_override_error() {
+        let dir =
+            std::env::temp_dir().join(format!("charybdis-override-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("std/cpi.s")).unwrap();
+        let loader = crate::modules(vec![dir.clone()]);
+        let err = loader("std.cpi").unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(err.contains("cpi.s"), "{err}");
     }
 }

@@ -564,6 +564,7 @@ dependencies = [
  "mollusk-svm",
  "solana-account",
  "solana-instruction",
+ "solana-program-error",
  "solana-pubkey",
  "solana-system-interface",
 ]

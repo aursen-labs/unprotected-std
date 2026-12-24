@@ -24,14 +24,14 @@
 # Allocation follows source order, not control flow: a slot is live from its
 # STD_STACK_ALLOC to the next STD_STACK_RESET in the file.
 #
-# ponytail: no overflow check — the frame is 4096 bytes and std keeps 1120,
-# so a slot past 4096 leaves the frame. sbpf's .if reads number literals
-# only, so the check waits for a real expression evaluator.
+# Overflow is caught at assembly time via an integer divide-by-zero trap when
+# STD_STACK_TOP exceeds the 4096-byte sBPF stack frame.
 
 .equ STD_STACK_BASE, 1120
 .equ STD_STACK_TOP, STD_STACK_BASE
 
 # name <- a fresh \size-byte slot. \size is an assembly-time constant.
+# Fails assembly if the allocation would exceed the 4096-byte stack frame.
 # One operator per .equ: sbpf evaluates a parenthesized expression to 0 and
 # chains right to left without precedence (`3 * 16 + 7` is 69), silently.
 .macro STD_STACK_ALLOC name, size
@@ -39,6 +39,8 @@
   .equ STD_STACK_SIZE, STD_STACK_SIZE + 7
   .equ STD_STACK_SIZE, STD_STACK_SIZE / 8
   .equ STD_STACK_TOP, STD_STACK_TOP + STD_STACK_SIZE * 8
+  .equ STD_STACK_CHK, 4096 / STD_STACK_TOP
+  .equ STD_STACK_CHK, 1 / STD_STACK_CHK
   .equ \name, STD_STACK_TOP
 .endm
 

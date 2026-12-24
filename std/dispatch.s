@@ -1,30 +1,24 @@
-# std.dispatch — variadic jump tables: STD_SWITCH on any register, and
-# DISPATCH, the one-byte instruction dispatch for ABIv0/v1.
+# std.dispatch — variadic jump tables (STD_SWITCH) and O(1) SIMD-0321 +
+# SIMD-0449 entrypoints (DISPATCH, DISPATCH8_*).
 #
-#   STD_SWITCH reg, default, target0, target1, ...
+# Both DISPATCH and DISPATCH8_BEGIN pre-populate the same register ABI for
+# every handler in constant CU independent of account count:
+#   r1  program input buffer ([r1 + 0] = num_accounts)
+#   r2  instruction data     ([r2 - 8] = ix_data_len)
+#   r3  SIMD-0449 u64[num_accounts] direct account-pointer table
+#   r5  32-byte program_id pointer
 #
-# Jumps to the target whose position equals \reg: target0 for 0, target1
-# for 1, and so on; any other value jumps to \default. One jeq per target,
-# so a lookup costs position + 1 instructions. Values are compared as
-# immediates — fine for tags and discriminators, which are small.
+#   DISPATCH ix_init, ix_deposit, ix_close
 #
-#   ldxb r3, [r2 + 3]
-#   STD_SWITCH r3, error_invalid_assertion, mw_value, mw_data, mw_account
-#
-#   DISPATCH instruction1, instruction2, ...
-#
-# The instruction's position is its u8 discriminator: instruction1 is 0,
-# instruction2 is 1, and so on. One byte gives 256 distinct instructions.
-# DISPATCH reads the instruction data pointer the VM leaves in r2 (SIMD-0321),
-# so it must run before anything overwrites r2. The selected handler gets r2
-# still pointing at the first data byte. It clobbers r4.
-#
-# Empty data and discriminators without a supplied target exit with
-# InvalidInstructionData.
+#   DISPATCH8_BEGIN
+#   DISPATCH8_CASE 0x1122334455667788, ix_alpha
+#   DISPATCH8_CASE 0xaabbccddeeff0011, ix_beta
+#   DISPATCH8_END
 
 .use std.error : STD_ERR_INVALID_INSTRUCTION_DATA
 .use std.assert : STD_FAIL
 
+# Jump to target[\reg] (0-indexed), else \default.
 .macro STD_SWITCH reg, default, target0, targets:vararg
   jeq \reg, 0, \target0
   .equ STD_SWITCH_N, 1
@@ -35,11 +29,16 @@
   ja \default
 .endm
 
-# Not built on STD_SWITCH: the switch's closing `ja` would land on the very
-# next instruction, costing a slot and a CU on the reject path.
+# One-byte discriminator dispatch with O(1) SIMD-0449 decode.
+# Leaves r1=input, r2=ix_data, r3=account_table, r5=program_id. Clobbers r4.
 .macro DISPATCH instruction1, instructions:vararg
   ldxdw r4, [r2 - 8]
   jeq r4, 0, dispatch_invalid_\@
+  mov64 r5, r2
+  add64 r5, r4
+  mov64 r3, r5
+  add64 r3, 39
+  and64 r3, -8
   ldxb r4, [r2 + 0]
 
   jeq r4, 0, \instruction1
@@ -50,5 +49,31 @@
   .endr
 
 dispatch_invalid_\@:
+  STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
+.endm
+
+# Eight-byte discriminator dispatch (Anchor / Codama style) with O(1) SIMD-0449
+# decode. Verifies ix_data_len >= 8, populates r3=account_table and
+# r5=program_id, and loads the u64 discriminator into r4. Each DISPATCH8_CASE
+# uses r0 as scratch so r3 and r5 survive into the selected handler.
+.macro DISPATCH8_BEGIN
+  ldxdw r4, [r2 - 8]
+  jge r4, 8, dispatch8_len_ok_\@
+  STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
+dispatch8_len_ok_\@:
+  mov64 r5, r2
+  add64 r5, r4
+  mov64 r3, r5
+  add64 r3, 39
+  and64 r3, -8
+  ldxdw r4, [r2 + 0]
+.endm
+
+.macro DISPATCH8_CASE disc, target
+  lddw r0, \disc
+  jeq r4, r0, \target
+.endm
+
+.macro DISPATCH8_END
   STD_FAIL STD_ERR_INVALID_INSTRUCTION_DATA
 .endm

@@ -22,9 +22,10 @@
 #                                 r0 = 0 found, 1 none. 1500 CU per bump
 #                                 tried, searching 255 down to 1.
 #
-# Limits: at most 16 seeds of at most 32 bytes each. Exceeding either does
-# not return an error in r0 — it aborts the VM. Generators and callers must
-# enforce the limits statically.
+# Limits: at most 16 seeds of at most 32 bytes each. sol_try_find_program_address
+# and invoke_signed abort the VM if exceeded; STD_PDA_CHECK hashes directly with
+# sol_sha256 without checking seed lengths, so callers passing dynamic seeds must
+# enforce <= 32 bytes themselves.
 #
 # Frame: the .equ block below is the source of truth; std/lib.s shows the
 # whole map. The seed array holds 18 entries — 16 seeds plus the program-id
@@ -83,22 +84,13 @@
 .endm
 
 # seeds[\off] <- 1 bump byte, staged at \soff. \bump is a register (it is
-# runtime data). Clobbers \t0.
+# runtime data). Safe even when \t0 aliases \bump. Clobbers \t0.
 .macro STD_PDA_SEED_BUMP seeds, off, stage, soff, bump, t0
+  stxb [\stage + \soff], \bump
   mov64 \t0, \stage
   add64 \t0, \soff
-  stxb [\t0 + 0], \bump
   stxdw [\seeds + \off + 0], \t0
   stdw [\seeds + \off + 8], 1
-.endm
-
-# pid <- pointer to this program's id, from the ix-data pointer \data
-# (first data byte, u64 length at [\data - 8]; the id follows the data).
-# ABIv0/v1 input layout. Clobbers \t0.
-.macro STD_PDA_PROGRAM_ID pid, data, t0
-  ldxdw \t0, [\data - 8]
-  mov64 \pid, \data
-  add64 \pid, \t0
 .endm
 
 # Exit \err unless the derived address at [r10 - STD_PDA_ADDR] equals
@@ -113,20 +105,17 @@
 # seed. Exit \err on mismatch. Appends {program id, 32} and {marker, 21}
 # after the caller's \n entries and hashes all \n + 2.
 #
-# Registers: \seeds in r1 and \prog in r3 (where STD_PDA_BEGIN and
-# STD_PDA_PROGRAM_ID leave them) or anywhere outside r0-r5; \acct outside
-# r0-r5; \n an immediate. Treat r0-r5 as clobbered.
+# Registers: \seeds in r1 and \prog in r3 (or anywhere outside r0-r5);
+# \acct outside r0-r5; \n an immediate. Treat r0-r5 as clobbered.
 .macro STD_PDA_CHECK seeds, n, prog, acct, err
+  .equ STD_PDA_END, \n * 16
   mov64 r1, \seeds
-  mov64 r3, \prog
-  mov64 r4, r1
-  add64 r4, \n * 16
-  stxdw [r4 + 0], r3
-  stdw [r4 + 8], 32
+  stxdw [r1 + STD_PDA_END + 0], \prog
+  stdw [r1 + STD_PDA_END + 8], 32
   mov64 r2, r10
   sub64 r2, STD_PDA_MARKER
-  stxdw [r4 + 16], r2
-  stdw [r4 + 24], 21
+  stxdw [r1 + STD_PDA_END + 16], r2
+  stdw [r1 + STD_PDA_END + 24], 21
   STD_PDA_STAGE8 r2, 0, 0x446d6172676f7250, r5
   STD_PDA_STAGE8 r2, 8, 0x6441646576697265, r5
   STD_PDA_STAGE8 r2, 16, 0x7373657264, r5
