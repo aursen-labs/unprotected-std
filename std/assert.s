@@ -12,6 +12,22 @@
   exit
 .endm
 
+# Fail with \err unless \reg == \val (register or signed 32-bit immediate).
+# Clobbers r0 only on failure.
+.macro STD_REQUIRE_EQ reg, val, err
+  jeq \reg, \val, std_require_eq_ok_\@
+  STD_FAIL \err
+std_require_eq_ok_\@:
+.endm
+
+# Fail with \err unless \reg != \val (register or signed 32-bit immediate).
+# Clobbers r0 only on failure.
+.macro STD_REQUIRE_NE reg, val, err
+  jne \reg, \val, std_require_ne_ok_\@
+  STD_FAIL \err
+std_require_ne_ok_\@:
+.endm
+
 .macro STD_REQUIRE_SIGNER acct, err
   ldxb r0, [\acct + ACCT_IS_SIGNER]
   jeq r0, 1, std_require_signer_ok_\@
@@ -74,32 +90,40 @@ std_require_mem32_ok_\@:
   STD_REQUIRE_MEM32 \acct, ACCT_OWNER, \k0, \k1, \k2, \k3, \err, \t0
 .endm
 
-# The 32 bytes at [\base + \disp] == the 32 bytes at register \expected?
+# The 32 bytes at [\base1 + \disp1] == the 32 bytes at [\base2 + \disp2]?
 # Exit \err if not. Four u64 compares beats a sol_memcmp_ syscall here: no CU
-# for the call, no scratch slot for its result.
-# Register rules: \base and \expected must not be r0; \tmp must be distinct
-# from r0, \base, and \expected. Clobbers r0 and \tmp.
-.macro STD_REQUIRE_MEM_EQ32 base, disp, expected, err, tmp
-  ldxdw r0, [\base + \disp + 0]
-  ldxdw \tmp, [\expected + 0]
+# for the call, no scratch slot for its result, and offsets on both sides avoid
+# `mov64`/`add64` pointer setup before comparing account keys or data fields.
+# Register rules: \base1 and \base2 must not be r0; \tmp must be distinct
+# from r0, \base1, and \base2. Clobbers r0 and \tmp.
+.macro STD_REQUIRE_MEM_EQ32 base1, disp1, base2, disp2, err, tmp
+  ldxdw r0, [\base1 + \disp1 + 0]
+  ldxdw \tmp, [\base2 + \disp2 + 0]
   jne r0, \tmp, std_require_mem_eq32_no_\@
-  ldxdw r0, [\base + \disp + 8]
-  ldxdw \tmp, [\expected + 8]
+  ldxdw r0, [\base1 + \disp1 + 8]
+  ldxdw \tmp, [\base2 + \disp2 + 8]
   jne r0, \tmp, std_require_mem_eq32_no_\@
-  ldxdw r0, [\base + \disp + 16]
-  ldxdw \tmp, [\expected + 16]
+  ldxdw r0, [\base1 + \disp1 + 16]
+  ldxdw \tmp, [\base2 + \disp2 + 16]
   jne r0, \tmp, std_require_mem_eq32_no_\@
-  ldxdw r0, [\base + \disp + 24]
-  ldxdw \tmp, [\expected + 24]
+  ldxdw r0, [\base1 + \disp1 + 24]
+  ldxdw \tmp, [\base2 + \disp2 + 24]
   jeq r0, \tmp, std_require_mem_eq32_ok_\@
 std_require_mem_eq32_no_\@:
   STD_FAIL \err
 std_require_mem_eq32_ok_\@:
 .endm
 
-# \acct.owner == the 32 bytes at \expected. Clobbers r0 and \tmp.
+# \acct.owner == the 32 bytes at raw pointer \expected (e.g. program_id in r5).
+# Clobbers r0 and \tmp.
 .macro STD_REQUIRE_OWNER acct, expected, err, tmp
-  STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \expected, \err, \tmp
+  STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \expected, 0, \err, \tmp
+.endm
+
+# \acct.owner == \owner_acct.key (compares two account pointers without extra
+# `mov64`/`add64` pointer setup). Clobbers r0 and \tmp.
+.macro STD_REQUIRE_OWNER_ACCT acct, owner_acct, err, tmp
+  STD_REQUIRE_MEM_EQ32 \acct, ACCT_OWNER, \owner_acct, ACCT_KEY, \err, \tmp
 .endm
 
 # Non-failing owner check (Pinocchio v0.12 AccountView::owned_by pattern):

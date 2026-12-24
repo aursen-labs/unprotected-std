@@ -153,5 +153,5 @@ std_merkle_check_\@:
   ldxdw r2, [r10 - STD_MERKLE_STATE + 0]
   mov64 r3, r10
   sub64 r3, STD_MERKLE_CUR
-  STD_REQUIRE_MEM_EQ32 r2, 0, r3, \err, r1
+  STD_REQUIRE_MEM_EQ32 r2, 0, r3, 0, \err, r1
 .endm

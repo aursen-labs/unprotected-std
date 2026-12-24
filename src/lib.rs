@@ -52,6 +52,98 @@ pub fn expand(
     Ok(expander.out)
 }
 
+/// Output of [`expand_with_prelude`]: the program source with 1-to-1 line
+/// numbers plus a generated `.include` prelude holding config defines and
+/// expanded `.use` modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expanded {
+    /// Program source with the first `.use` replaced by `.include "<prelude>"`
+    /// and any further `.use` lines commented out, keeping line numbers intact.
+    pub source: String,
+    /// Config `.equ` defines and expanded `.use` modules. Empty when the source
+    /// has no `.use` directives and references no config defines outside `.if`.
+    pub prelude: String,
+}
+
+/// Expand every `.use` in `src` into a separate prelude referenced via a single
+/// `.include`, keeping the program's own line numbers 1-to-1 so `sbpf`
+/// diagnostics point at the original source lines.
+pub fn expand_with_prelude(
+    src: &str,
+    prelude_name: &str,
+    load: &dyn Fn(&str) -> Result<String>,
+    defines: &BTreeMap<String, i64>,
+) -> Result<Expanded> {
+    let mut prelude = String::new();
+    for (name, value) in defines {
+        prelude.push_str(&format!(".equ {name}, {value}\n"));
+    }
+
+    let mut defined_by = BTreeMap::new();
+    for name in exports(src) {
+        defined_by.insert(name, "<input>".to_string());
+    }
+    let extra: BTreeSet<String> = words(src).map(str::to_string).collect();
+
+    let mut expander = Expander {
+        load,
+        defines,
+        emitted: BTreeMap::new(),
+        requested: BTreeMap::new(),
+        visited_all: BTreeSet::new(),
+        defined_by,
+        active_section: ".text".to_string(),
+        out: prelude,
+    };
+
+    let mut body = String::with_capacity(src.len());
+    let mut current_section = ".text".to_string();
+    let mut has_use = false;
+
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if !is_use(trimmed) {
+            if let Some(sec) = section_directive(trimmed) {
+                current_section = sec.to_string();
+            }
+            body.push_str(&substitute(line, defines));
+            body.push('\n');
+            continue;
+        }
+
+        if !has_use {
+            expander.active_section = current_section.clone();
+            body.push_str(&format!(".include \"{prelude_name}\"\n"));
+            has_use = true;
+        } else {
+            body.push_str("# ");
+            body.push_str(line);
+            body.push('\n');
+        }
+
+        let at = format!("<input>:{}", idx + 1);
+        expander.expand_use(trimmed, &at, None, &extra, true)?;
+    }
+
+    if !has_use {
+        let needs_defines = !defines.is_empty() && words(&body).any(|w| defines.contains_key(w));
+        if !needs_defines {
+            return Ok(Expanded {
+                source: body,
+                prelude: String::new(),
+            });
+        }
+        let mut with_inc = format!(".include \"{prelude_name}\"\n");
+        with_inc.push_str(&body);
+        body = with_inc;
+    }
+
+    Ok(Expanded {
+        source: body,
+        prelude: expander.out,
+    })
+}
+
 /// Module loader: the filesystem first, then the compiled-in `std/`, so a
 /// project vendors nothing but can still override `std/cpi.s` locally.
 /// Only falls back to built-in modules when no local file exists; I/O errors
@@ -293,46 +385,55 @@ impl Expander<'_> {
                 }
 
                 let at = format!("{origin}:{}", item.start + n);
-                let (child, imports) =
-                    parse_use(trimmed).ok_or_else(|| format!("{at}: malformed `.use`"))?;
-                let path =
-                    module_path(child).ok_or_else(|| format!("{at}: bad module name `{child}`"))?;
-                let source = (self.load)(child).map_err(|e| format!("{at}: {e}"))?;
-                if let Some(names) = &imports {
-                    let exported = self.exports_transitive(&source, child)?;
-                    for name in names {
-                        if !exported.contains(*name) {
-                            return Err(format!(
-                                "{at}: `{child}` does not define `{name}` ({path})"
-                            ));
-                        }
-                    }
-                }
+                self.expand_use(trimmed, &at, want, &extra, emit)?;
+            }
+        }
+        Ok(())
+    }
 
-                // Explicit import list: restrict to the listed names (plus
-                // their own transitive dependencies inside `child`).
-                // Unqualified `.use` inside a pruned module: forward the
-                // caller's wanted names and referenced words so re-exports
-                // (like `std.lib`) and transitive dependencies resolve.
-                let child_want = match &imports {
-                    Some(names) => Some(names.iter().map(|s| (*s).to_string()).collect()),
-                    None => want.map(|w| {
-                        let mut child_w = extra.clone();
-                        child_w.extend(w.iter().cloned());
-                        child_w
-                    }),
-                };
-                let saved_section = self.active_section.clone();
-                if emit {
-                    self.out.push_str(&format!("# --- .use {child} ({path})\n"));
-                }
-                self.module(&source, &path, child, child_want.as_ref(), &extra)?;
-                if self.active_section != saved_section {
-                    self.out.push_str(&saved_section);
-                    self.out.push('\n');
-                    self.active_section = saved_section;
+    fn expand_use(
+        &mut self,
+        trimmed: &str,
+        at: &str,
+        want: Option<&BTreeSet<String>>,
+        extra: &BTreeSet<String>,
+        emit: bool,
+    ) -> Result<()> {
+        let (child, imports) =
+            parse_use(trimmed).ok_or_else(|| format!("{at}: malformed `.use`"))?;
+        let path = module_path(child).ok_or_else(|| format!("{at}: bad module name `{child}`"))?;
+        let source = (self.load)(child).map_err(|e| format!("{at}: {e}"))?;
+        if let Some(names) = &imports {
+            let exported = self.exports_transitive(&source, child)?;
+            for name in names {
+                if !exported.contains(*name) {
+                    return Err(format!("{at}: `{child}` does not define `{name}` ({path})"));
                 }
             }
+        }
+
+        // Explicit import list: restrict to the listed names (plus their own
+        // transitive dependencies inside `child`).
+        // Unqualified `.use` inside a pruned module: forward the caller's
+        // wanted names and referenced words so re-exports (like `std.lib`) and
+        // transitive dependencies resolve.
+        let child_want = match &imports {
+            Some(names) => Some(names.iter().map(|s| (*s).to_string()).collect()),
+            None => want.map(|w| {
+                let mut child_w = extra.clone();
+                child_w.extend(w.iter().cloned());
+                child_w
+            }),
+        };
+        let saved_section = self.active_section.clone();
+        if emit {
+            self.out.push_str(&format!("# --- .use {child} ({path})\n"));
+        }
+        self.module(&source, &path, child, child_want.as_ref(), extra)?;
+        if self.active_section != saved_section {
+            self.out.push_str(&saved_section);
+            self.out.push('\n');
+            self.active_section = saved_section;
         }
         Ok(())
     }
@@ -1233,5 +1334,78 @@ mod tests {
         let err = loader("std.cpi").unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert!(err.contains("cpi.s"), "{err}");
+    }
+
+    #[test]
+    fn expand_with_prelude_preserves_line_numbers_1_to_1() {
+        let src = "# header\n.use std.input : ACCT_KEY\n.use std.assert : STD_REQUIRE_EQ\n\n.globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n";
+        let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &defines,
+        )
+        .unwrap();
+
+        let src_lines: Vec<&str> = src.lines().collect();
+        let out_lines: Vec<&str> = exp.source.lines().collect();
+        assert_eq!(out_lines.len(), src_lines.len(), "{}", exp.source);
+        assert_eq!(out_lines[0], "# header");
+        assert_eq!(out_lines[1], ".include \"_charybdis_prelude.inc\"");
+        assert_eq!(out_lines[2], "# .use std.assert : STD_REQUIRE_EQ");
+        assert_eq!(out_lines[5], "entrypoint:");
+        assert!(
+            exp.prelude.contains(".equ SBPF_VERSION, 3"),
+            "{}",
+            exp.prelude
+        );
+        assert!(exp.prelude.contains(".equ ACCT_KEY,"), "{}", exp.prelude);
+        assert!(
+            exp.prelude.contains(".macro STD_REQUIRE_EQ "),
+            "{}",
+            exp.prelude
+        );
+    }
+
+    #[test]
+    fn expand_with_prelude_skips_prelude_when_no_use_or_define_ref() {
+        let src = ".if SBPF_VERSION == 3\n.globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n.endif\n";
+        let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
+        let exp =
+            expand_with_prelude(src, "_charybdis_prelude.inc", &modules(&[]), &defines).unwrap();
+        assert!(exp.prelude.is_empty(), "{}", exp.prelude);
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(exp.source.contains(".if 3 == 3"), "{}", exp.source);
+    }
+
+    #[test]
+    fn expand_with_prelude_emits_prelude_for_bare_define_ref() {
+        let src = ".globl entrypoint\nentrypoint:\n  mov64 r0, SBPF_VERSION\n  exit\n";
+        let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
+        let exp =
+            expand_with_prelude(src, "_charybdis_prelude.inc", &modules(&[]), &defines).unwrap();
+        assert!(
+            exp.prelude.contains(".equ SBPF_VERSION, 3"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.source
+                .starts_with(".include \"_charybdis_prelude.inc\"\n")
+        );
+    }
+
+    #[test]
+    fn expand_with_prelude_catches_user_symbol_collision() {
+        let src = ".use std.input : ACCT_KEY\n.equ ACCT_KEY, 0\n";
+        let err = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("ACCT_KEY"), "{err}");
     }
 }

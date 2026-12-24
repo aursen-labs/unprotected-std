@@ -98,7 +98,7 @@
 .macro STD_PDA_REQUIRE_DERIVED acct, err
   mov64 r3, r10
   sub64 r3, STD_PDA_ADDR
-  STD_REQUIRE_MEM_EQ32 \acct, ACCT_KEY, r3, \err, r1
+  STD_REQUIRE_MEM_EQ32 \acct, ACCT_KEY, r3, 0, \err, r1
 .endm
 
 # \acct.key == PDA(seeds[0..\n], 32 bytes at \prog)? The bump is the last

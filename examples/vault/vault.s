@@ -3,11 +3,7 @@
 # Build it as an sbpf project: put this at src/<name>/<name>.s and run
 # `charybdis build` from the project root.
 
-.use std.input : STD_ACCTS_LOAD
-.use std.error : STD_ERR_NOT_ENOUGH_ACCOUNT_KEYS, STD_ERR_INVALID_INSTRUCTION_DATA, STD_ERR_MISSING_REQUIRED_SIGNATURES, STD_ERR_INVALID_ARGUMENT, STD_ERR_INCORRECT_PROGRAM_ID
-.use std.assert : STD_REQUIRE_NUM_ACCOUNTS, STD_REQUIRE_IX_DATA_LEN, STD_REQUIRE_SIGNER, STD_REQUIRE_WRITABLE, STD_REQUIRE_SYSTEM_PROGRAM
-.use std.dispatch : DISPATCH
-.use std.cpi : STD_SYS_TRANSFER
+.use std.lib
 
 .globl entrypoint
 entrypoint:

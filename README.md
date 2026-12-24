@@ -17,9 +17,11 @@ charybdis build -a v3
 charybdis deploy
 ```
 
-`build`, `test` and `e2e` expand `.use` first, into
-`.charybdis/<project>/src/<name>/<name>.s`, and assemble from there — so
-assembler errors point at the expanded file. `charybdis clean` removes it.
+`build`, `test` and `e2e` expand `.use` into a per-program
+`_charybdis_prelude.inc` inside `.charybdis/<project>/src/<name>/` and replace
+the first `.use` with `.include "_charybdis_prelude.inc"` — keeping program
+line numbers 1-to-1 so assembler errors point at your original lines.
+`charybdis clean` removes `.charybdis/`.
 
 ## `.use`
 
@@ -58,7 +60,7 @@ Defaults: `SBPF_VERSION = 3`, `ABI = 1`.
 |---|---|
 | `std.input` | Input-buffer layout, `STD_ALIGN8`, `STD_PROGRAM_ID`, `STD_IX_DATA_LEN`, and O(1) SIMD-0321 + SIMD-0449 direct account-pointer access (`STD_ACCT_TABLE`, `STD_INPUT_WITH_R2`, `STD_ACCT_AT`, `STD_ACCT_AT_REG`, `STD_ACCTS_LOAD`). |
 | `std.error` | The 26 builtin `ProgramError` codes as the runtime decodes r0 at exit — `n << 32`, mirroring [solana-program-error](https://docs.rs/solana-program-error). Custom errors are their own u32, except custom 0 (`STD_ERR_CUSTOM_ZERO`). |
-| `std.assert` | Account and input guards: `STD_REQUIRE_SIGNER` / `_WRITABLE` / `_EXECUTABLE` / `_DATA_LEN` / `_DATA_LEN_MIN` / `_IX_DATA_LEN` / `_IX_DATA_LEN_MIN` / `_NUM_ACCOUNTS` / `_KEY` / `_KEY_NEQ` / `_OWNER` / `_ZERO32` / `_SYSTEM_OWNER` / `_SYSTEM_PROGRAM` / `_DISC1` / `_DISC8`, plus non-failing `STD_IS_OWNED_BY`. |
+| `std.assert` | Account, value, and input guards: `STD_REQUIRE_EQ` / `_NE` / `_SIGNER` / `_WRITABLE` / `_EXECUTABLE` / `_DATA_LEN` / `_DATA_LEN_MIN` / `_IX_DATA_LEN` / `_IX_DATA_LEN_MIN` / `_NUM_ACCOUNTS` / `_KEY` / `_KEY_NEQ` / `_OWNER` / `_OWNER_ACCT` / `_MEM_EQ32` (two-sided offsets) / `_ZERO32` / `_SYSTEM_OWNER` / `_SYSTEM_PROGRAM` / `_DISC1` / `_DISC8`, plus non-failing `STD_IS_OWNED_BY`. |
 | `std.ids` | Well-known program and sysvar pubkeys (System, SPL Token, Token-2022, ATA, Clock, Rent, Instructions, EpochSchedule, BPF Upgradeable Loader, Compute Budget, Native Loader) as 4×u64 LE quads, plus `STD_WRITE_ID` and `STD_REQUIRE_TOKEN_PROGRAM` / `_TOKEN_2022_PROGRAM` / `_ATA_PROGRAM`. |
 | `std.struct` | Assembly-time field offset builder (`STD_STRUCT_BEGIN` / `_BEGIN_AT`, `STD_FIELD`, `STD_FIELD_ALIGNED`, `STD_STRUCT_END`). Zero bytes, zero CU. |
 | `std.mem` | Unrolled inline 32-byte pubkey/hash ops (`STD_MEMCPY32`, `STD_MEMZERO32`, `STD_IS_ZERO32`) and wrappers for `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`. |
