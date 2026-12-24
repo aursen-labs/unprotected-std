@@ -14,18 +14,23 @@
 //! substituted into `.if`
 //! conditions, because the upstream `.if` evaluator takes number literals only.
 
+mod lower;
+mod safety;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::PathBuf,
+    sync::OnceLock,
 };
 
 /// ponytail: errors are strings — the only consumer prints them. Swap for a
 /// typed enum when something needs to match on the variant.
 pub type Result<T> = std::result::Result<T, String>;
 
-/// Expand every `.use` in `src`.
+/// Expand every `.use` in `src`, lower Phase 1/2 naming directives, and run
+/// static register safety + macro aliasing checks.
 ///
 /// `load` maps a module path (`"std.cpi"`) to its source. `defines` are
 /// emitted as `.equ` and substituted into `.if` conditions.
@@ -34,6 +39,18 @@ pub fn expand(
     load: &dyn Fn(&str) -> Result<String>,
     defines: &BTreeMap<String, i64>,
 ) -> Result<String> {
+    // Collect imported macros/symbols from top-level `.use` directives so
+    // lowering and static safety checks see all imported macros and constants
+    // while reporting errors at exact `src` line numbers.
+    let imported_prelude = collect_top_level_prelude(src, load, defines)?;
+    let mut macro_table = safety::MacroTable::default();
+    macro_table.ingest(&imported_prelude);
+    macro_table.ingest(src);
+    for name in defines.keys() {
+        macro_table.symbols.insert(name.clone());
+    }
+    let lowered = lower::lower_and_check(src, &macro_table, &find_builtin_module)?;
+
     let mut out = String::new();
     for (name, value) in defines {
         out.push_str(&format!(".equ {name}, {value}\n"));
@@ -48,7 +65,7 @@ pub fn expand(
         active_section: ".text".to_string(),
         out,
     };
-    expander.module(src, "<input>", "<input>", None, &BTreeSet::new())?;
+    expander.module(&lowered, "<input>", "<input>", None, &BTreeSet::new())?;
     Ok(expander.out)
 }
 
@@ -66,8 +83,9 @@ pub struct Expanded {
 }
 
 /// Expand every `.use` in `src` into a separate prelude referenced via a single
-/// `.include`, keeping the program's own line numbers 1-to-1 so `sbpf`
-/// diagnostics point at the original source lines.
+/// `.include`, lower Phase 1/2 naming directives 1-to-1, and run static
+/// register safety + macro aliasing checks so `sbpf` diagnostics point at the
+/// original source lines.
 pub fn expand_with_prelude(
     src: &str,
     prelude_name: &str,
@@ -125,6 +143,14 @@ pub fn expand_with_prelude(
         expander.expand_use(trimmed, &at, None, &extra, true)?;
     }
 
+    let mut macro_table = safety::MacroTable::default();
+    macro_table.ingest(&expander.out);
+    macro_table.ingest(src);
+    for name in defines.keys() {
+        macro_table.symbols.insert(name.clone());
+    }
+    let mut body = lower::lower_and_check(&body, &macro_table, &find_builtin_module)?;
+
     if !has_use {
         let needs_defines = !defines.is_empty() && words(&body).any(|w| defines.contains_key(w));
         if !needs_defines {
@@ -142,6 +168,71 @@ pub fn expand_with_prelude(
         source: body,
         prelude: expander.out,
     })
+}
+
+fn collect_top_level_prelude(
+    src: &str,
+    load: &dyn Fn(&str) -> Result<String>,
+    defines: &BTreeMap<String, i64>,
+) -> Result<String> {
+    let extra: BTreeSet<String> = words(src).map(str::to_string).collect();
+    let mut expander = Expander {
+        load,
+        defines,
+        emitted: BTreeMap::new(),
+        requested: BTreeMap::new(),
+        visited_all: BTreeSet::new(),
+        defined_by: BTreeMap::new(),
+        active_section: ".text".to_string(),
+        out: String::new(),
+    };
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if is_use(trimmed) {
+            let at = format!("<input>:{}", idx + 1);
+            expander.expand_use(trimmed, &at, None, &extra, true)?;
+        }
+    }
+    Ok(expander.out)
+}
+
+const BUILTIN_STD_MODULES: &[&str] = &[
+    "std.input",
+    "std.error",
+    "std.assert",
+    "std.ids",
+    "std.struct",
+    "std.mem",
+    "std.math",
+    "std.sysvar",
+    "std.account",
+    "std.cpi",
+    "std.spl",
+    "std.pda",
+    "std.dispatch",
+    "std.str",
+    "std.stack",
+    "std.log",
+    "std.return_data",
+    "std.hash",
+];
+
+fn find_builtin_module(sym: &str) -> Option<String> {
+    static INDEX: OnceLock<BTreeMap<String, &'static str>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for &module in BUILTIN_STD_MODULES {
+            if let Some(src) = builtin(module) {
+                let mut tbl = safety::MacroTable::default();
+                tbl.ingest(src);
+                for s in tbl.symbols {
+                    map.entry(s).or_insert(module);
+                }
+            }
+        }
+        map
+    });
+    index.get(sym).map(|m| (*m).to_string())
 }
 
 /// Module loader: the filesystem first, then the compiled-in `std/`, so a
@@ -1407,5 +1498,595 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("ACCT_KEY"), "{err}");
+    }
+
+    // =========================================================================
+    // Phase 1: 1-to-1 `.s` naming layer
+    // =========================================================================
+
+    #[test]
+    fn dotted_namespaces_lower_and_preserve_1_to_1_lines() {
+        let src = "\
+.use std.lib
+
+.accounts DepositAccts
+  owner
+  vault
+  sysprog
+.end
+
+.proc ix_deposit, DepositAccts
+  require.num_accounts r1, DepositAccts.len, err.not_enough_account_keys
+  require.ix_data_len r2, 9, err.invalid_instruction_data
+  acct.load accts, owner=r6, vault=r7, sysprog=r8
+  require.signer owner, err.missing_required_signatures
+  require.writable vault, err.invalid_argument
+  require.system_program sysprog, err.incorrect_program_id, r4
+  ldxdw amount=r9, [r2 + 1]
+  sys.transfer owner, vault, sysprog, amount
+  mov64 r0, 0
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            exp.source.lines().count(),
+            src.lines().count(),
+            "1-to-1 line count must hold:\n{}",
+            exp.source
+        );
+        assert!(exp.source.contains(".equ DepositAccts__owner, 0"));
+        assert!(exp.source.contains(".equ DepositAccts__vault, 8"));
+        assert!(exp.source.contains(".equ DepositAccts__sysprog, 16"));
+        assert!(exp.source.contains(".equ DepositAccts__len, 3"));
+        assert!(exp.source.contains("ix_deposit:"));
+        assert!(exp.source.contains(
+            "STD_REQUIRE_NUM_ACCOUNTS r1, DepositAccts__len, STD_ERR_NOT_ENOUGH_ACCOUNT_KEYS"
+        ));
+        assert!(exp.source.contains("STD_ACCTS_LOAD r3, r6, r7, r8"));
+        assert!(
+            exp.source
+                .contains("STD_REQUIRE_SIGNER r6, STD_ERR_MISSING_REQUIRED_SIGNATURES")
+        );
+        assert!(exp.source.contains("STD_SYS_TRANSFER r6, r7, r8, r9"));
+    }
+
+    #[test]
+    fn unknown_dotted_name_reports_dotted_name_not_mangled() {
+        let src = "\
+.use std.lib
+.proc ix_test
+  require.singner r6, err.invalid_argument
+  exit
+";
+        let err = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("require.singner"), "{err}");
+        assert!(!err.contains("STD_REQUIRE_SINGNER"), "{err}");
+        assert!(err.contains("<input>:3"), "{err}");
+
+        let bad_err = "\
+.use std.lib
+.proc ix_test
+  require.signer r6, err.not_a_real_error
+  exit
+";
+        let err = expand_with_prelude(
+            bad_err,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("err.not_a_real_error"), "{err}");
+        assert!(!err.contains("STD_ERR_NOT_A_REAL_ERROR"), "{err}");
+    }
+
+    #[test]
+    fn unimported_dotted_name_suggests_module() {
+        let src = "\
+.use std.error
+.proc ix_test
+  require.signer r6, err.missing_required_signatures
+  exit
+";
+        let err = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("require.signer"), "{err}");
+        assert!(err.contains("std.assert"), "{err}");
+    }
+
+    #[test]
+    fn struct_accounts_frame_and_typed_operands_lower_1_to_1() {
+        let src = "\
+.use std.lib
+
+.struct Escrow
+  disc:    u8
+  seed:    u64
+  maker:   pubkey
+  extra:   [u8; 4]
+  flags:   u16
+  count:   u32
+  bump:    u8
+.end
+
+.accounts MakeAccts
+  maker
+  escrow Escrow
+  vault Token
+.end
+
+.proc ix_make, MakeAccts
+  .frame
+    tbl: MakeAccts
+    amt: u64
+  .end
+  stxdw [sp.tbl], accts
+  ldxdw maker=r6, [accts.maker]
+  ldxdw escrow=r7, [accts.escrow]
+  ldxdw vault=r8, [accts.vault]
+  ldxdw r0, [escrow.lamports]
+  ldxdw r0, [escrow.data.seed]
+  ldxdw r0, [vault.data.amount]
+  stxdw [sp.amt], r0
+  require.data_len escrow, Escrow.size, err.invalid_account_data
+  require.data_len vault, Token.size, err.invalid_account_data
+  std.memcpy32 escrow.data.maker, maker.key, r4
+  require.mem_eq32 escrow.data.maker, maker.key, err.illegal_owner, r4
+  exit
+
+.proc ix_other
+  .frame
+    tbl: u64
+  .end
+  stxdw [sp.tbl], r3
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            exp.source.lines().count(),
+            src.lines().count(),
+            "{}",
+            exp.source
+        );
+        // Struct offsets: 1 + 8 + 32 + 4 + 2 + 4 + 1 = 52
+        assert!(exp.source.contains(".equ Escrow__disc, 0"));
+        assert!(exp.source.contains(".equ Escrow__seed, 1"));
+        assert!(exp.source.contains(".equ Escrow__maker, 9"));
+        assert!(exp.source.contains(".equ Escrow__extra, 41"));
+        assert!(exp.source.contains(".equ Escrow__flags, 45"));
+        assert!(exp.source.contains(".equ Escrow__count, 47"));
+        assert!(exp.source.contains(".equ Escrow__bump, 51"));
+        assert!(exp.source.contains(".equ Escrow__size, 52"));
+        // Typed memory operands
+        assert!(exp.source.contains("ldxdw r6, [r3 + MakeAccts__maker]"));
+        assert!(exp.source.contains("ldxdw r7, [r3 + MakeAccts__escrow]"));
+        assert!(exp.source.contains("ldxdw r8, [r3 + MakeAccts__vault]"));
+        assert!(exp.source.contains("ldxdw r0, [r7 + ACCT_LAMPORTS]"));
+        assert!(
+            exp.source
+                .contains("ldxdw r0, [r7 + ACCT_DATA + Escrow__seed]")
+        );
+        assert!(
+            exp.source
+                .contains("ldxdw r0, [r8 + ACCT_DATA + SPL_ACCT_AMOUNT]")
+        );
+        // Outside-bracket (reg, offset) pair expansion
+        assert!(
+            exp.source
+                .contains("STD_MEMCPY32 r7, ACCT_DATA + Escrow__maker, r6, ACCT_KEY, r4")
+        );
+        assert!(exp.source.contains(
+            "STD_REQUIRE_MEM_EQ32 r7, ACCT_DATA + Escrow__maker, r6, ACCT_KEY, STD_ERR_ILLEGAL_OWNER, r4"
+        ));
+        // Per-proc isolated frame symbols
+        assert!(
+            exp.source
+                .contains("STD_STACK_ALLOC __frame_ix_make_tbl, 8")
+        );
+        assert!(
+            exp.source
+                .contains("STD_STACK_ALLOC __frame_ix_other_tbl, 8")
+        );
+        assert!(exp.source.contains("stxdw [r10 - __frame_ix_make_tbl], r3"));
+        assert!(
+            exp.source
+                .contains("stxdw [r10 - __frame_ix_other_tbl], r3")
+        );
+    }
+
+    #[test]
+    fn ascii_string_immediates_lower_and_reject_over_8_bytes() {
+        let src = "\
+.use std.lib
+.equ SEED_LIT, \"escrow\"
+.proc ix_test
+  pda.begin seeds=r1, stage=r2
+  pda.stage8 stage, 0, \"escrow\", r0
+  lddw r4, \"12345678\"
+  exit
+.rodata
+  DEF_STR greeting, \"hello world from charybdis\"
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(
+            exp.source.contains(".equ SEED_LIT, 0x776f72637365"),
+            "{}",
+            exp.source
+        );
+        assert!(
+            exp.source
+                .contains("STD_PDA_STAGE8 r2, 0, 0x776f72637365, r0"),
+            "{}",
+            exp.source
+        );
+        assert!(
+            exp.source.contains("lddw r4, 0x3837363534333231"),
+            "{}",
+            exp.source
+        );
+        // DEF_STR string must stay untouched!
+        assert!(
+            exp.source
+                .contains("DEF_STR greeting, \"hello world from charybdis\""),
+            "{}",
+            exp.source
+        );
+
+        let too_long = ".proc ix_test\n  lddw r0, \"123456789\"\n  exit\n";
+        let err = expand(too_long, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("9 bytes") && err.contains("maximum 8 bytes"),
+            "{err}"
+        );
+
+        let non_ascii = ".proc ix_test\n  lddw r0, \"é\"\n  exit\n";
+        let err = expand(non_ascii, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("ASCII"), "{err}");
+    }
+
+    #[test]
+    fn frame_outside_proc_and_unclosed_blocks_error() {
+        let src = ".use std.stack\n.frame\n  x: u64\n.end\n";
+        let err = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains(".proc"), "{err}");
+
+        let unclosed = ".struct Foo\n  x: u64\n";
+        let err = expand(unclosed, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("unclosed `.struct Foo`"), "{err}");
+    }
+
+    // =========================================================================
+    // Phase 2: Static register safety & derived clobber analysis
+    // =========================================================================
+
+    #[test]
+    fn inline_rebind_and_raw_write_kill_prior_alias() {
+        // Inline rebinding kills prior alias on r8
+        let src = "\
+.use std.lib
+.accounts Accts
+  mint_a
+  mint_b
+.end
+.proc ix_test, Accts
+  ldxdw mint_a=r8, [accts.mint_a]
+  ldxdw mint_b=r8, [accts.mint_b]
+  require.writable mint_a, err.invalid_argument
+  exit
+";
+        let err = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("mint_a") && err.contains("r8") && err.contains("mint_b"),
+            "{err}"
+        );
+
+        // Raw write to r6 kills prior alias on r6
+        let raw_write = "\
+.use std.lib
+.proc ix_test
+  .let maker = r6 : Account
+  mov64 r6, 0
+  require.signer maker, err.missing_required_signatures
+  exit
+";
+        let err = expand(raw_write, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("maker") && err.contains("r6") && err.contains("mov64"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn derived_clobber_catches_forgotten_accts_reload_after_cpi() {
+        let bad = "\
+.use std.lib
+.accounts Accts
+  owner
+  vault
+  sysprog
+  extra
+.end
+.proc ix_test, Accts
+  .frame
+    accts: u64
+  .end
+  stxdw [sp.accts], accts
+  acct.load accts, owner=r6, vault=r7, sysprog=r8
+  sys.transfer owner, vault, sysprog, 100
+  # Forgot `ldxdw accts=r4, [sp.accts]` here!
+  ldxdw extra=r9, [accts.extra]
+  exit
+";
+        let err = expand(bad, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("accts") && err.contains("r3") && err.contains("sys.transfer"),
+            "{err}"
+        );
+
+        // Reloading `ldxdw accts=r4, [sp.accts]` fixes it cleanly AND preserves type!
+        let good = "\
+.use std.lib
+.accounts Accts
+  owner
+  vault
+  sysprog
+  extra
+.end
+.proc ix_test, Accts
+  .frame
+    accts: u64
+  .end
+  stxdw [sp.accts], accts
+  acct.load accts, owner=r6, vault=r7, sysprog=r8
+  sys.transfer owner, vault, sysprog, 100
+  ldxdw accts=r4, [sp.accts]
+  ldxdw extra=r9, [accts.extra]
+  require.writable extra, err.invalid_argument
+  exit
+";
+        let exp = expand_with_prelude(
+            good,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            exp.source.contains("ldxdw r9, [r4 + Accts__extra]"),
+            "{}",
+            exp.source
+        );
+    }
+
+    #[test]
+    fn derived_clobber_ignores_fail_only_exit_path_and_checks_custom_macros() {
+        // `require.ne` only writes r0 inside `STD_FAIL` (which exits), so an alias
+        // on r0 stays live on fall-through!
+        let ok = "\
+.use std.lib
+.proc ix_test
+  ldxdw amount=r0, [r2 + 1]
+  require.ne amount, 0, err.invalid_argument
+  add64 r6, amount
+  exit
+";
+        expand(ok, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+
+        // `require.signer` writes r0 on the fall-through path, so an alias on r0 IS killed!
+        let clobbered = "\
+.use std.lib
+.proc ix_test
+  ldxdw amount=r0, [r2 + 1]
+  require.signer r6, err.missing_required_signatures
+  add64 r6, amount
+  exit
+";
+        let err = expand(clobbered, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("amount") && err.contains("r0") && err.contains("require.signer"),
+            "{err}"
+        );
+
+        // User-defined macro with no annotations: clobbers derived directly from body!
+        let custom = "\
+.macro SCRIBBLE_R4
+  mov64 r4, 123
+.endm
+.proc ix_test
+  .let saved = r4
+  SCRIBBLE_R4
+  add64 r0, saved
+  exit
+";
+        let err = expand(custom, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("saved") && err.contains("r4") && err.contains("SCRIBBLE_R4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn control_flow_join_escape_hatch_revives_alias_zero_overhead() {
+        let src = "\
+.use std.lib
+.proc ix_test
+  .let x = r4
+  jeq r1, 0, skip_cpi
+  sys.transfer r6, r7, r8, r9
+  ja done
+skip_cpi:
+  .live x
+  add64 r0, x
+done:
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(exp.source.contains("# .live x"), "{}", exp.source);
+        assert!(exp.source.contains("add64 r0, r4"), "{}", exp.source);
+    }
+
+    #[test]
+    fn macro_arg_aliasing_lint_catches_hazards_and_allows_safe_cases() {
+        let cases_err = [
+            // r0 passed as \tmp to STD_REQUIRE_MEM_EQ32
+            (
+                "STD_REQUIRE_MEM_EQ32 r6, 0, r7, 0, STD_ERR_ILLEGAL_OWNER, r0",
+                "r0",
+            ),
+            // \tmp aliases \base1
+            (
+                "STD_REQUIRE_MEM_EQ32 r6, 0, r7, 0, STD_ERR_ILLEGAL_OWNER, r6",
+                "r6",
+            ),
+            // \base1 == r0
+            (
+                "STD_REQUIRE_MEM_EQ32 r0, 0, r7, 0, STD_ERR_ILLEGAL_OWNER, r1",
+                "r0",
+            ),
+            // \tmp aliases \src in STD_MEMCPY32
+            ("STD_MEMCPY32 r6, 0, r7, 0, r7", "r7"),
+            // \t0 == r0 in STD_REQUIRE_MEM32
+            (
+                "STD_REQUIRE_MEM32 r6, 0, 1, 2, 3, 4, STD_ERR_INVALID_ARGUMENT, r0",
+                "r0",
+            ),
+            // \tmp == r0 in STD_REQUIRE_ZERO32
+            (
+                "STD_REQUIRE_ZERO32 r6, 0, STD_ERR_INVALID_ARGUMENT, r0",
+                "r0",
+            ),
+            // \tmp == r0 in STD_CHECKED_MUL
+            (
+                "STD_CHECKED_MUL r6, r7, STD_ERR_ARITHMETIC_OVERFLOW, r0",
+                "r0",
+            ),
+            // \dst == r0 in STD_CHECKED_MUL
+            (
+                "STD_CHECKED_MUL r0, r6, STD_ERR_ARITHMETIC_OVERFLOW, r1",
+                "r0",
+            ),
+            // \tmp == \rhs in STD_CHECKED_MUL
+            (
+                "STD_CHECKED_MUL r6, r7, STD_ERR_ARITHMETIC_OVERFLOW, r7",
+                "r7",
+            ),
+            // \src == r3 (internal scratch in STD_SPL_TRANSFER)
+            ("STD_SPL_TRANSFER r3, r7, r8, r9, r5, 0, 0", "r3"),
+            // \tbl clobbered before final load in STD_ACCTS_LOAD
+            ("STD_ACCTS_LOAD r3, r3, r6", "r3"),
+        ];
+
+        for (call_line, expected_reg) in cases_err {
+            let src =
+                format!(".use std.lib\n.globl entrypoint\nentrypoint:\n  {call_line}\n  exit\n");
+            let err = expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .expect_err(&format!("expected aliasing error for `{call_line}`"));
+            assert!(
+                err.contains(expected_reg),
+                "for `{call_line}` expected `{expected_reg}` in error, got: {err}"
+            );
+        }
+
+        // Known-safe cases MUST pass!
+        let cases_ok = [
+            "STD_CHECKED_MUL r6, r6, STD_ERR_ARITHMETIC_OVERFLOW, r1",
+            "STD_CHECKED_ADD r6, r6, STD_ERR_ARITHMETIC_OVERFLOW",
+            "STD_CHECKED_SUB r6, r6, STD_ERR_ARITHMETIC_OVERFLOW",
+            "STD_ACCTS_LOAD r3, r6, r7, r3",
+            "STD_REQUIRE_MEM_EQ32 r6, 0, r6, 32, STD_ERR_INVALID_ARGUMENT, r1",
+            "STD_MUL_DIV r0, r6, r7, r8, STD_ERR_ARITHMETIC_OVERFLOW",
+            "STD_SPL_TRANSFER r1, r2, r8, r9, r0, r5, 0",
+        ];
+
+        for call_line in cases_ok {
+            let src =
+                format!(".use std.lib\n.globl entrypoint\nentrypoint:\n  {call_line}\n  exit\n");
+            expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .unwrap_or_else(|e| panic!("expected safe call `{call_line}` to pass, got: {e}"));
+        }
+    }
+
+    #[test]
+    fn backwards_compatible_with_raw_assembly() {
+        let src = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  STD_REQUIRE_NUM_ACCOUNTS r1, 2, STD_ERR_NOT_ENOUGH_ACCOUNT_KEYS
+  STD_ACCTS_LOAD r3, r6, r7
+  STD_REQUIRE_SIGNER r6, STD_ERR_MISSING_REQUIRED_SIGNATURES
+  ldxdw r0, [r7 + ACCT_LAMPORTS]
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(exp.source.contains("STD_ACCTS_LOAD r3, r6, r7"));
+        assert!(exp.source.contains("ldxdw r0, [r7 + ACCT_LAMPORTS]"));
+    }
+
+    #[test]
+    fn examples_lower_1_to_1_without_errors() {
+        for (name, src) in [
+            ("vault", include_str!("../examples/vault/vault.s")),
+            ("escrow", include_str!("../examples/escrow/escrow.s")),
+        ] {
+            let exp = expand_with_prelude(
+                src,
+                "_charybdis_prelude.inc",
+                &crate::modules(vec![]),
+                &BTreeMap::new(),
+            )
+            .unwrap_or_else(|e| panic!("{name} failed to lower: {e}"));
+            assert_eq!(
+                exp.source.lines().count(),
+                src.lines().count(),
+                "{name} did not preserve 1-to-1 line count"
+            );
+        }
     }
 }
