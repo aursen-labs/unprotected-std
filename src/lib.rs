@@ -44,11 +44,12 @@ pub fn expand(
     // while reporting errors at exact `src` line numbers.
     let imported_prelude = collect_top_level_prelude(src, load, defines)?;
     let mut macro_table = safety::MacroTable::default();
+    for (name, &val) in defines {
+        macro_table.symbols.insert(name.clone());
+        macro_table.defines.insert(name.clone(), val);
+    }
     macro_table.ingest(&imported_prelude);
     macro_table.ingest(src);
-    for name in defines.keys() {
-        macro_table.symbols.insert(name.clone());
-    }
     let lowered = lower::lower_and_check(src, &macro_table, &find_builtin_module)?;
 
     let mut out = String::new();
@@ -144,11 +145,12 @@ pub fn expand_with_prelude(
     }
 
     let mut macro_table = safety::MacroTable::default();
-    macro_table.ingest(&expander.out);
-    macro_table.ingest(src);
-    for name in defines.keys() {
+    for (name, &val) in defines {
         macro_table.symbols.insert(name.clone());
+        macro_table.defines.insert(name.clone(), val);
     }
+    macro_table.ingest(&expander.out);
+    macro_table.ingest(&body);
     let mut body = lower::lower_and_check(&body, &macro_table, &find_builtin_module)?;
 
     if !has_use {
@@ -2087,6 +2089,432 @@ entrypoint:
                 src.lines().count(),
                 "{name} did not preserve 1-to-1 line count"
             );
+        }
+    }
+
+    #[test]
+    fn typed_pointer_mutation_invalidates_alias() {
+        // Destructive loop cursor macro (`acct.snapshot_all`) mutates `accts` (r3)
+        // past the end of the account table, so subsequent `[accts.owner]` must fail.
+        let snap = "\
+.use std.lib
+.accounts Accts
+  owner
+  vault
+.end
+.proc ix_test, Accts
+  acct.snapshot_all accts, r6, r4, r5
+  ldxdw owner=r7, [accts.owner]
+  exit
+";
+        let err = expand(snap, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("accts") && err.contains("acct.snapshot_all"),
+            "{err}"
+        );
+
+        // Overwriting a typed `Account` alias with `pda.bump` or `add64` or `mov64 0` invalidates it.
+        for bad_stmt in ["pda.bump owner", "add64 owner, 8", "mov64 owner, 0"] {
+            let src = format!(
+                "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  acct.load accts, owner=r6
+  {bad_stmt}
+  ldxdw r0, [owner.lamports]
+  exit
+"
+            );
+            let err = expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .expect_err(&format!("expected error after `{bad_stmt}`"));
+            assert!(err.contains("owner"), "for `{bad_stmt}` got: {err}");
+        }
+
+        // Loading a slot into `accts` itself without rebinding invalidates `accts` (`Accounts`).
+        let overwrite_accts = "\
+.use std.lib
+.accounts Accts
+  owner
+  vault
+.end
+.proc ix_test, Accts
+  acct.load accts, owner=r6, accts
+  ldxdw v=r7, [accts.vault]
+  exit
+";
+        let err = expand(overwrite_accts, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("accts"), "{err}");
+
+        // Reloading the SAME type into a live typed alias (`ldxdw owner, [sp.owner]`) stays valid!
+        let reload_same_type = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  .frame
+    owner: Account
+  .end
+  acct.load accts, owner=r6
+  stxdw [sp.owner], owner
+  ldxdw owner, [sp.owner]
+  ldxdw r0, [owner.lamports]
+  exit
+";
+        expand(reload_same_type, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn rhs_type_inference_only_propagates_on_ldxdw_and_mov64_and_resets_frame_slots() {
+        // `add64 x=r7, owner` must NOT type `x` as `Account`
+        let add_src = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  acct.load accts, owner=r6
+  add64 x=r7, owner
+  ldxdw r0, [x.lamports]
+  exit
+";
+        let err = expand(add_src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("untyped"), "{err}");
+
+        // `ldxb tag=r7, [sp.owner]` loads 1 byte, NOT an Account pointer
+        let ldxb_src = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  .frame
+    owner: Account
+  .end
+  ldxb tag=r7, [sp.owner]
+  ldxdw r0, [tag.lamports]
+  exit
+";
+        let err = expand(ldxb_src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("untyped"), "{err}");
+
+        // Overwriting an untyped `u64` frame slot with a raw value clears its inferred `Accounts` type
+        let reuse_slot = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  .frame
+    scratch: u64
+  .end
+  stxdw [sp.scratch], accts
+  stxdw [sp.scratch], r9
+  ldxdw x=r4, [sp.scratch]
+  ldxdw r0, [x.owner]
+  exit
+";
+        let err = expand(reuse_slot, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("untyped"), "{err}");
+    }
+
+    #[test]
+    fn accounts_load_and_at_bounds_and_duplicate_rebind_checks() {
+        let too_many = "\
+.use std.lib
+.accounts Pair
+  a
+  b
+.end
+.proc ix_test, Pair
+  acct.load accts, a=r6, b=r7, c=r8
+  exit
+";
+        let err = expand(too_many, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("loads 3 accounts") && err.contains("only defines 2"),
+            "{err}"
+        );
+
+        let oob_at = "\
+.use std.lib
+.accounts Pair
+  a
+  b
+.end
+.proc ix_test, Pair
+  acct.at x=r6, accts, 2
+  exit
+";
+        let err = expand(oob_at, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("out of bounds") && err.contains("Pair"),
+            "{err}"
+        );
+
+        let dup_name = "\
+.use std.lib
+.accounts Pair
+  a
+  b
+.end
+.proc ix_test, Pair
+  acct.load accts, a=r6, a=r7
+  exit
+";
+        let err = expand(dup_name, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("duplicate inline register binding name"),
+            "{err}"
+        );
+
+        // Two outputs bound to the same register in one macro call
+        let dup_reg = "\
+.macro TWO_OUT a, b
+  mov64 \\a, 1
+  stxdw [r10 - 8], \\a
+  mov64 \\b, 2
+.endm
+.proc ix_test
+  TWO_OUT x=r6, y=r6
+  exit
+";
+        let err = expand(dup_reg, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("r6"), "{err}");
+    }
+
+    #[test]
+    fn bare_and_malformed_directives_and_unbind_validation() {
+        for bad in [
+            ".proc\n",
+            ".let\n",
+            ".rebind\n",
+            ".live\n",
+            ".unbind\n",
+            ".struct\n",
+            ".accounts\n",
+            ".proc p\n  .frame extra\n",
+            ".proc p\n  .endproc extra\n",
+            ".proc p\n  .unbind never_bound\n",
+            ".proc p\n  .unbind r6\n",
+            ".struct S\n  a: u64\n.end\n.struct S\n  b: u64\n.end\n",
+            ".accounts A\n  x\n.end\n.accounts A\n  y\n.end\n",
+        ] {
+            let err = expand(bad, &modules(&[]), &BTreeMap::new())
+                .expect_err(&format!("expected error for `{bad}`"));
+            assert!(err.contains("<input>:"), "expected line info in: {err}");
+        }
+
+        // Valid `.unbind` kills alias and prevents subsequent use
+        let unbind_ok = "\
+.proc ix_test
+  .let x = r6
+  .unbind x
+  add64 r0, x
+  exit
+";
+        let err = expand(unbind_ok, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("x") && err.contains(".unbind"), "{err}");
+    }
+
+    #[test]
+    fn safety_handles_if_branches_inline_labels_syscall_clobbers_and_v2_insns() {
+        // 1. `.if` / `.else` inside a macro only follows the active branch when `defines` is known
+        let if_macro = "\
+.macro COND_CLOBBER
+  .if SBPF_VERSION >= 3
+    mov64 r4, 1
+  .else
+    mov64 r5, 1
+  .endif
+.endm
+.proc ix_test
+  .let keep_r5 = r5
+  COND_CLOBBER
+  add64 r0, keep_r5
+  exit
+";
+        let v3 = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
+        let v1 = BTreeMap::from([("SBPF_VERSION".to_string(), 1)]);
+        // Under v3, only r4 is clobbered -> keep_r5 stays live!
+        expand(if_macro, &modules(&[]), &v3).unwrap();
+        expand_with_prelude(if_macro, "_p.inc", &modules(&[]), &v3).unwrap();
+        // Under v1, r5 IS clobbered -> keep_r5 must be rejected!
+        let err = expand(if_macro, &modules(&[]), &v1).unwrap_err();
+        assert!(err.contains("keep_r5") && err.contains("r5"), "{err}");
+        let err2 = expand_with_prelude(if_macro, "_p.inc", &modules(&[]), &v1).unwrap_err();
+        assert!(err2.contains("keep_r5") && err2.contains("r5"), "{err2}");
+
+        // 2. Inline labels inside macros are preserved and analyzed accurately
+        let inline_lbl = "\
+.macro INLINE_LBL r
+  jeq \\r, 0, done_\\@
+  mov64 r4, 99
+done_\\@: mov64 r5, 1
+.endm
+.proc ix_test
+  .let saved = r5
+  INLINE_LBL r6
+  add64 r0, saved
+  exit
+";
+        let err = expand(inline_lbl, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("saved") && err.contains("r5"), "{err}");
+
+        // 3. Caller parameter clobbering a staged syscall argument register before `call`
+        let syscall_clash = "\
+.macro LOG_WITH_TMP ptr, tmp
+  mov64 r1, \\ptr
+  ldxdw \\tmp, [r1 + 0]
+  mov64 r2, \\tmp
+  call sol_log_
+.endm
+.proc ix_test
+  LOG_WITH_TMP r6, r1
+  exit
+";
+        let err = expand(syscall_clash, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("r1") && err.contains("syscall"), "{err}");
+
+        // Safe when `\tmp` does not collide with staged r1/r2
+        let syscall_ok = "\
+.macro LOG_WITH_TMP ptr, tmp
+  mov64 r1, \\ptr
+  ldxdw \\tmp, [r1 + 0]
+  mov64 r2, \\tmp
+  call sol_log_
+.endm
+.proc ix_test
+  LOG_WITH_TMP r6, r4
+  exit
+";
+        expand(syscall_ok, &modules(&[]), &BTreeMap::new()).unwrap();
+
+        // 4. `uhmul64` / `bswap64` kill aliases on destination register
+        for insn in ["uhmul64 r6, r7", "shmul64 r6, r7", "bswap64 r6"] {
+            let src = format!(
+                "\
+.proc ix_test
+  .let val = r6
+  {insn}
+  add64 r0, val
+  exit
+"
+            );
+            let err = expand(&src, &modules(&[]), &BTreeMap::new())
+                .expect_err(&format!("expected `{insn}` to kill `val`"));
+            assert!(err.contains("val") && err.contains("r6"), "{err}");
+        }
+
+        // 5. `parse_reg` rejects non-canonical spellings like `r01` / `r00`, so `r01` is
+        // a valid identifier and NOT confused with `r1`.
+        let r01_alias = "\
+.proc ix_test
+  .let r01 = r6
+  add64 r0, r01
+  exit
+";
+        let out = expand(r01_alias, &modules(&[]), &BTreeMap::new()).unwrap();
+        assert!(out.contains("add64 r0, r6"), "{out}");
+
+        // 6. Monotone lattice: conditional write of unread value followed by different origin
+        // overwrite at the merge point is caught!
+        let merge_unread = "\
+.macro COND_OVERWRITE a, b
+  jeq \\a, 0, skip_\\@
+  mov64 \\a, 1
+skip_\\@:
+  mov64 \\b, 2
+.endm
+.proc ix_test
+  COND_OVERWRITE r6, r6
+  exit
+";
+        let err = expand(merge_unread, &modules(&[]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("r6"), "{err}");
+    }
+
+    #[test]
+    fn macro_arg_lint_covers_broad_stdlib_surface() {
+        let cases_err = [
+            // `STD_IS_ZERO32`: dst_flag == tmp, dst_flag == base, tmp == base
+            ("STD_IS_ZERO32 r6, r7, 0, r6", "r6"),
+            ("STD_IS_ZERO32 r6, r6, 0, r7", "r6"),
+            ("STD_IS_ZERO32 r6, r7, 0, r7", "r7"),
+            // `STD_IX_SYSVAR_AT`: dst == acct, dst == idx
+            (
+                "STD_IX_SYSVAR_AT r6, r6, 0, STD_ERR_INVALID_ARGUMENT, r4",
+                "r6",
+            ),
+            (
+                "STD_IX_SYSVAR_AT r6, r7, r6, STD_ERR_INVALID_ARGUMENT, r4",
+                "r6",
+            ),
+            // `STD_PDA_CHECK`: prog in r1 clobbered by `mov64 r1, \seeds`
+            ("STD_PDA_CHECK r6, 2, r1, r7, STD_ERR_INVALID_SEEDS", "r1"),
+            // `STD_PDA_FIND`: prog in r2 clobbered by `mov64 r2, \n`
+            (
+                "STD_PDA_FIND r1, 2, r2, r7, STD_ERR_INVALID_SEEDS, STD_ERR_INVALID_SEEDS",
+                "r2",
+            ),
+            // `STD_MEMCPY`: swapped r2, r1 clobbers src before move
+            ("STD_MEMCPY r2, r1, r3", "r1"),
+            // `STD_SPL_SET_AUTHORITY`: new_auth_ptr in r0 clobbered by `mov64 r0, r10`
+            ("STD_SPL_SET_AUTHORITY r6, r7, r8, 0, r0, 0, 0", "r0"),
+            // `STD_MERKLE_VERIFY_SHA256`: leaf_ptr in r0 clobbered by `mov64 r0, \proof_len`
+            (
+                "STD_MERKLE_VERIFY_SHA256 r6, r0, r8, r9, STD_ERR_INVALID_ARGUMENT",
+                "r0",
+            ),
+            // `STD_LAMPORTS_TRANSFER`: t0 == from, t0 == r0
+            (
+                "STD_LAMPORTS_TRANSFER r6, r7, r8, STD_ERR_INSUFFICIENT_FUNDS, r6",
+                "r6",
+            ),
+            (
+                "STD_LAMPORTS_TRANSFER r6, r7, r8, STD_ERR_INSUFFICIENT_FUNDS, r0",
+                "r0",
+            ),
+            // `STD_ACCT_REALLOC`: t0 == r0, t0 == acct
+            ("STD_ACCT_REALLOC r6, r7, STD_ERR_INVALID_REALLOC, r0", "r0"),
+            ("STD_ACCT_REALLOC r6, r7, STD_ERR_INVALID_REALLOC, r6", "r6"),
+            // `STD_CHECKED_ADD`: dst == r0
+            ("STD_CHECKED_ADD r0, r6, STD_ERR_ARITHMETIC_OVERFLOW", "r0"),
+        ];
+
+        for (call_line, expected_reg) in cases_err {
+            let src =
+                format!(".use std.lib\n.globl entrypoint\nentrypoint:\n  {call_line}\n  exit\n");
+            let err = expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .expect_err(&format!("expected aliasing error for `{call_line}`"));
+            assert!(
+                err.contains(expected_reg),
+                "for `{call_line}` expected `{expected_reg}` in error, got: {err}"
+            );
+        }
+
+        let cases_ok = [
+            "STD_IS_ZERO32 r6, r7, 0, r4",
+            "STD_IX_SYSVAR_AT r6, r7, r4, STD_ERR_INVALID_ARGUMENT, r4",
+            "STD_PDA_CHECK r1, 2, r3, r7, STD_ERR_INVALID_SEEDS",
+            "STD_PDA_FIND r1, 2, r3, r7, STD_ERR_INVALID_SEEDS, STD_ERR_INVALID_SEEDS",
+            "STD_MEMCPY r1, r2, r3",
+            "STD_SPL_SET_AUTHORITY r6, r7, r8, 0, r9, 0, 0",
+            "STD_MERKLE_VERIFY_SHA256 r6, r7, r8, r9, STD_ERR_INVALID_ARGUMENT",
+            "STD_LAMPORTS_TRANSFER r6, r7, r8, STD_ERR_INSUFFICIENT_FUNDS, r4",
+            "STD_ACCT_REALLOC r6, r7, STD_ERR_INVALID_REALLOC, r4",
+            "STD_MUL_DIV_CEIL r6, r7, r8, r9, STD_ERR_ARITHMETIC_OVERFLOW",
+            "STD_WIDENING_MUL r6, r7, r8, r9",
+        ];
+
+        for call_line in cases_ok {
+            let src =
+                format!(".use std.lib\n.globl entrypoint\nentrypoint:\n  {call_line}\n  exit\n");
+            expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .unwrap_or_else(|e| panic!("expected safe call `{call_line}` to pass, got: {e}"));
         }
     }
 }

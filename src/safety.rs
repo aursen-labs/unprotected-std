@@ -35,6 +35,9 @@ pub struct MacroTable {
     /// All defined symbol names (top-level `.macro`, `.equ`, labels, and
     /// in-macro `.equ` / `STD_STACK_ALLOC` names like `STD_CPI_SIG_N`).
     pub symbols: BTreeSet<String>,
+    /// Known compile-time integer constants (from config `defines` and
+    /// top-level `.equ` literals) for evaluating `.if` inside macros.
+    pub defines: BTreeMap<String, i64>,
 }
 
 impl MacroTable {
@@ -76,9 +79,19 @@ impl MacroTable {
                     cur = Some(def);
                 }
             } else if let Some(rest) = strip_keyword(code, ".equ") {
-                let sym = rest.split(',').next().unwrap_or("").trim();
-                if is_plain_ident(sym) {
-                    self.symbols.insert(sym.to_string());
+                if let Some((sym_raw, val_raw)) = rest.split_once(',') {
+                    let sym = sym_raw.trim();
+                    if is_plain_ident(sym) {
+                        self.symbols.insert(sym.to_string());
+                        if let Some(v) = eval_const_i64(val_raw.trim(), &self.defines) {
+                            self.defines.insert(sym.to_string(), v);
+                        }
+                    }
+                } else {
+                    let sym = rest.trim();
+                    if is_plain_ident(sym) {
+                        self.symbols.insert(sym.to_string());
+                    }
                 }
             } else if let Some(label) = code.strip_suffix(':') {
                 let label = label.trim();
@@ -249,7 +262,7 @@ pub fn analyze_macro_call(
             }
             continue;
         }
-        if visits[pc] >= 4 {
+        if visits[pc] >= 64 {
             continue;
         }
         visits[pc] += 1;
@@ -451,7 +464,31 @@ impl StepTracker<'_> {
         // 3. Apply writes / calls.
         match &insn.kind {
             InsnKind::Call => {
-                // `call` consumes r1..r5 as syscall/function arguments, then clobbers r0..r5.
+                // `call` consumes r1..r5 as syscall/function arguments: if the macro
+                // staged a hardcoded arg in r1..r5 and a caller parameter subsequently
+                // overwrote it before `call`, flag the collision.
+                for r in 1..6u8 {
+                    if (state.hardcoded_live_for_call & (1u8 << r)) != 0 {
+                        match &state.regs[r as usize] {
+                            RegVal::Owned {
+                                origin: Origin::Param { name, .. },
+                                ..
+                            } => {
+                                return Err(format!(
+                                    "{at}: macro `{display_name}` argument `\\{name}` (r{r}) clobbers syscall argument register r{r} before call"
+                                ));
+                            }
+                            RegVal::Conflict(other) => {
+                                return Err(format!(
+                                    "{at}: macro `{display_name}` syscall argument register r{r} conflicts with {other} before call"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                state.hardcoded_live_for_call = 0;
+                // `call` clobbers r0..r5.
                 for r in 0..6u8 {
                     if on_fallthrough {
                         self.clobbered_on_fallthrough |= 1u16 << r;
@@ -491,6 +528,9 @@ impl StepTracker<'_> {
                             }
                         }
 
+                        if matches!(write.origin, Origin::Hardcoded(_)) && (1..6).contains(&r) {
+                            state.hardcoded_live_for_call |= 1u8 << r;
+                        }
                         state.regs[r as usize] = RegVal::Owned {
                             origin: write.origin.clone(),
                             unread: true,
@@ -506,9 +546,18 @@ impl StepTracker<'_> {
 
 /// Whether a macro parameter name designates a pure scratch/temporary register.
 pub fn is_scratch_param_name(name: &str) -> bool {
-    matches!(name, "tmp" | "t0" | "t1" | "t2" | "t3" | "scratch")
+    matches!(name, "tmp" | "scratch")
         || name.starts_with("tmp_")
         || name.starts_with("scratch_")
+        || name
+            .strip_prefix('t')
+            .is_some_and(|d| d.len() == 1 && d.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("tmp")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("scratch")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,12 +607,15 @@ enum RegVal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AbstractState {
     regs: [RegVal; 10],
+    /// Bitmask of r1..r5 written by `Origin::Hardcoded` since the last `call`.
+    hardcoded_live_for_call: u8,
 }
 
 impl AbstractState {
     fn entry() -> Self {
         Self {
             regs: std::array::from_fn(|_| RegVal::CallerInput),
+            hardcoded_live_for_call: 0,
         }
     }
 
@@ -572,6 +624,7 @@ impl AbstractState {
         for i in 0..10 {
             out.regs[i] = join_reg_val(&self.regs[i], &other.regs[i]);
         }
+        out.hardcoded_live_for_call = self.hardcoded_live_for_call | other.hardcoded_live_for_call;
         out
     }
 }
@@ -594,43 +647,15 @@ fn join_reg_val(a: &RegVal, b: &RegVal) -> RegVal {
             origin: oa.clone(),
             unread: *ua || *ub,
         },
-        // One branch leaves an input param untouched while another updates that
-        // same param (e.g. `STD_MIN dst, rhs` conditionally writes `\dst`).
-        (
-            RegVal::CallerInput,
-            RegVal::Owned {
-                origin: o @ Origin::Param { .. },
-                ..
-            },
-        )
-        | (
-            RegVal::Owned {
-                origin: o @ Origin::Param { .. },
-                ..
-            },
-            RegVal::CallerInput,
-        ) => RegVal::Owned {
+        // One branch leaves a register untouched while another writes it
+        // (e.g. `STD_MIN dst, rhs` conditionally writes `\dst`, or `STD_MUL_DIV`
+        // loop entry). Preserve `unread` so the lattice stays strictly monotone
+        // (`CallerInput < Owned(o, false) < Owned(o, true) < Conflict < CallClobbered`)
+        // and overwriting an unread value on a merge path is still caught.
+        (RegVal::CallerInput, RegVal::Owned { origin: o, unread })
+        | (RegVal::Owned { origin: o, unread }, RegVal::CallerInput) => RegVal::Owned {
             origin: o.clone(),
-            unread: false,
-        },
-        // One branch skips an internal write to a hardcoded scratch reg while
-        // another writes it (e.g. `STD_MUL_DIV` loop entry).
-        (
-            RegVal::CallerInput,
-            RegVal::Owned {
-                origin: o @ Origin::Hardcoded(_),
-                ..
-            },
-        )
-        | (
-            RegVal::Owned {
-                origin: o @ Origin::Hardcoded(_),
-                ..
-            },
-            RegVal::CallerInput,
-        ) => RegVal::Owned {
-            origin: o.clone(),
-            unread: false,
+            unread: *unread,
         },
         (RegVal::CallClobbered, _) | (_, RegVal::CallClobbered) => RegVal::CallClobbered,
         (RegVal::Conflict(s), _) | (_, RegVal::Conflict(s)) => RegVal::Conflict(s.clone()),
@@ -749,19 +774,94 @@ fn expand_macro_body(
     *counter += 1;
     let suffix = format!("__m{id}");
 
+    expand_lines(table, &def.body, bindings, &suffix, out, counter, depth);
+}
+
+fn expand_lines(
+    table: &MacroTable,
+    lines: &[String],
+    bindings: &BTreeMap<String, BoundArg>,
+    suffix: &str,
+    out: &mut Vec<SeqItem>,
+    counter: &mut usize,
+    depth: usize,
+) {
     let mut i = 0;
-    while i < def.body.len() {
-        let code = strip_comment(&def.body[i]).trim();
+    while i < lines.len() {
+        let code = strip_comment(&lines[i]).trim();
         if code.is_empty() {
             i += 1;
+            continue;
+        }
+        // Handle `.if <cond> ... [.else ...] .endif`
+        if let Some(cond_raw) = strip_keyword(code, ".if") {
+            let mut end = i + 1;
+            let mut else_pos: Option<usize> = None;
+            let mut nest = 1usize;
+            while end < lines.len() {
+                let inner = strip_comment(&lines[end]).trim();
+                if strip_keyword(inner, ".if").is_some() {
+                    nest += 1;
+                } else if inner == ".else" && nest == 1 {
+                    else_pos = Some(end);
+                } else if inner == ".endif" {
+                    nest -= 1;
+                    if nest == 0 {
+                        break;
+                    }
+                }
+                end += 1;
+            }
+            let then_slice = &lines[i + 1..else_pos.unwrap_or(end).min(lines.len())];
+            let else_slice: &[String] = match else_pos {
+                Some(ep) => &lines[ep + 1..end.min(lines.len())],
+                None => &[],
+            };
+            let cond_subst = subst_text(cond_raw.trim(), bindings, suffix);
+            match eval_const_i64(&cond_subst, &table.defines) {
+                Some(v) if v != 0 => {
+                    expand_lines(table, then_slice, bindings, suffix, out, counter, depth);
+                }
+                Some(_) => {
+                    expand_lines(table, else_slice, bindings, suffix, out, counter, depth);
+                }
+                None => {
+                    // Unknown compile-time condition: model as parallel CFG diamond
+                    // rather than concatenating both branches linearly.
+                    let branch_id = *counter;
+                    *counter += 1;
+                    let else_lbl = format!("__if_else_{branch_id}");
+                    let end_lbl = format!("__if_end_{branch_id}");
+                    out.push(SeqItem::Insn(ExpandedInsn {
+                        kind: InsnKind::CondJump {
+                            op: BranchOp::Other,
+                            lhs: None,
+                            rhs: None,
+                            target: else_lbl.clone(),
+                        },
+                        reads: Vec::new(),
+                        write: None,
+                    }));
+                    expand_lines(table, then_slice, bindings, suffix, out, counter, depth);
+                    out.push(SeqItem::Insn(ExpandedInsn {
+                        kind: InsnKind::Jump(end_lbl.clone()),
+                        reads: Vec::new(),
+                        write: None,
+                    }));
+                    out.push(SeqItem::Label(else_lbl));
+                    expand_lines(table, else_slice, bindings, suffix, out, counter, depth);
+                    out.push(SeqItem::Label(end_lbl));
+                }
+            }
+            i = end + 1;
             continue;
         }
         // Handle `.irp var, \vararg ... .endr`
         if let Some(rest) = strip_keyword(code, ".irp") {
             let mut end = i + 1;
             let mut nest = 1usize;
-            while end < def.body.len() {
-                let inner = strip_comment(&def.body[end]).trim();
+            while end < lines.len() {
+                let inner = strip_comment(&lines[end]).trim();
                 if strip_keyword(inner, ".irp").is_some() {
                     nest += 1;
                 } else if inner == ".endr" {
@@ -796,7 +896,7 @@ fn expand_macro_body(
                             })
                             .collect()
                     };
-                let irp_body = &def.body[i + 1..end.min(def.body.len())];
+                let irp_body = &lines[i + 1..end.min(lines.len())];
                 for (val_text, val_origin) in items {
                     let mut inner_bindings = bindings.clone();
                     inner_bindings.insert(
@@ -806,24 +906,22 @@ fn expand_macro_body(
                             origin: val_origin,
                         },
                     );
-                    for body_line in irp_body {
-                        expand_one_line(
-                            table,
-                            body_line,
-                            &inner_bindings,
-                            &suffix,
-                            out,
-                            counter,
-                            depth,
-                        );
-                    }
+                    expand_lines(
+                        table,
+                        irp_body,
+                        &inner_bindings,
+                        suffix,
+                        out,
+                        counter,
+                        depth,
+                    );
                 }
             }
             i = end + 1;
             continue;
         }
 
-        expand_one_line(table, &def.body[i], bindings, &suffix, out, counter, depth);
+        expand_one_line(table, &lines[i], bindings, suffix, out, counter, depth);
         i += 1;
     }
 }
@@ -837,16 +935,30 @@ fn expand_one_line(
     counter: &mut usize,
     depth: usize,
 ) {
-    let code = strip_comment(line).trim();
+    let mut code = strip_comment(line).trim();
     if code.is_empty() || code.starts_with('.') {
         return;
     }
 
-    // Label line
+    // Standalone label line (`foo:`)
     if let Some(lbl) = code.strip_suffix(':') {
         let substituted = subst_text(lbl.trim(), bindings, suffix);
         out.push(SeqItem::Label(substituted));
         return;
+    }
+
+    // Inline label prefix (`foo_@: mov64 r0, 0`)
+    if let Some((lhs, rhs)) = code.split_once(':') {
+        let lbl_raw = lhs.trim();
+        let rest = rhs.trim_start();
+        if !lbl_raw.is_empty() && !lbl_raw.contains(char::is_whitespace) && !rest.is_empty() {
+            let substituted = subst_text(lbl_raw, bindings, suffix);
+            out.push(SeqItem::Label(substituted));
+            code = rest;
+            if code.starts_with('.') {
+                return;
+            }
+        }
     }
 
     let (mnemonic, rest) = split_mnemonic(code);
@@ -895,7 +1007,8 @@ fn eval_arg_provenance(
     suffix: &str,
 ) -> (String, Option<Origin>) {
     let trimmed = raw.trim();
-    if let Some(pname) = trimmed.strip_prefix('\\')
+    let stripped = trimmed.strip_suffix("\\()").unwrap_or(trimmed);
+    if let Some(pname) = stripped.strip_prefix('\\')
         && is_plain_ident(pname)
         && let Some(BoundArg::Single { text, origin }) = bindings.get(pname)
     {
@@ -1242,6 +1355,8 @@ pub fn is_rmw_dst(m: &str) -> bool {
             | "lmul"
             | "lmul32"
             | "lmul64"
+            | "uhmul64"
+            | "shmul64"
             | "div"
             | "div32"
             | "div64"
@@ -1290,15 +1405,275 @@ pub fn is_rmw_dst(m: &str) -> bool {
             | "le16"
             | "le32"
             | "le64"
+            | "bswap16"
+            | "bswap32"
+            | "bswap64"
             | "hor64"
     )
 }
 
-/// Parse `r0`..`r10` into its register number.
+/// Parse `r0`..`r10` into its register number (exact spelling; rejects `r01`, `r+1`, etc.).
 pub fn parse_reg(tok: &str) -> Option<u8> {
-    let rest = tok.strip_prefix('r')?;
-    let n: u8 = rest.parse().ok()?;
-    (n <= 10).then_some(n)
+    match tok {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        "r8" => Some(8),
+        "r9" => Some(9),
+        "r10" => Some(10),
+        _ => None,
+    }
+}
+
+/// Evaluate a constant integer expression (used for `.if` inside macros).
+fn eval_const_i64(expr: &str, defines: &BTreeMap<String, i64>) -> Option<i64> {
+    let mut p = ConstExprParser {
+        src: expr.as_bytes(),
+        pos: 0,
+        defines,
+    };
+    let val = p.parse_or_or()?;
+    p.skip_ws();
+    (p.pos == p.src.len()).then_some(val)
+}
+
+struct ConstExprParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    defines: &'a BTreeMap<String, i64>,
+}
+
+impl ConstExprParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, pat: &[u8]) -> bool {
+        self.skip_ws();
+        if self.src[self.pos..].starts_with(pat) {
+            self.pos += pat.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_or_or(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_and_and()?;
+        while self.eat(b"||") {
+            let rhs = self.parse_and_and()?;
+            lhs = i64::from(lhs != 0 || rhs != 0);
+        }
+        Some(lhs)
+    }
+
+    fn parse_and_and(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_or()?;
+        while self.eat(b"&&") {
+            let rhs = self.parse_bit_or()?;
+            lhs = i64::from(lhs != 0 && rhs != 0);
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_xor()?;
+        loop {
+            self.skip_ws();
+            if self.src[self.pos..].starts_with(b"|") && !self.src[self.pos..].starts_with(b"||") {
+                self.pos += 1;
+                lhs |= self.parse_bit_xor()?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_and()?;
+        while self.eat(b"^") {
+            lhs ^= self.parse_bit_and()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_eq()?;
+        loop {
+            self.skip_ws();
+            if self.src[self.pos..].starts_with(b"&") && !self.src[self.pos..].starts_with(b"&&") {
+                self.pos += 1;
+                lhs &= self.parse_eq()?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_eq(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_rel()?;
+        loop {
+            if self.eat(b"==") {
+                let rhs = self.parse_rel()?;
+                lhs = i64::from(lhs == rhs);
+            } else if self.eat(b"!=") {
+                let rhs = self.parse_rel()?;
+                lhs = i64::from(lhs != rhs);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_rel(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            if self.eat(b"<=") {
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs <= rhs);
+            } else if self.eat(b">=") {
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs >= rhs);
+            } else {
+                self.skip_ws();
+                if self.src[self.pos..].starts_with(b"<")
+                    && !self.src[self.pos..].starts_with(b"<<")
+                {
+                    self.pos += 1;
+                    let rhs = self.parse_shift()?;
+                    lhs = i64::from(lhs < rhs);
+                } else if self.src[self.pos..].starts_with(b">")
+                    && !self.src[self.pos..].starts_with(b">>")
+                {
+                    self.pos += 1;
+                    let rhs = self.parse_shift()?;
+                    lhs = i64::from(lhs > rhs);
+                } else {
+                    break;
+                }
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            if self.eat(b"<<") {
+                let rhs = self.parse_add()?;
+                lhs = lhs.wrapping_shl(rhs as u32);
+            } else if self.eat(b">>") {
+                let rhs = self.parse_add()?;
+                lhs = lhs.wrapping_shr(rhs as u32);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            if self.eat(b"+") {
+                lhs = lhs.wrapping_add(self.parse_mul()?);
+            } else if self.eat(b"-") {
+                lhs = lhs.wrapping_sub(self.parse_mul()?);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            if self.eat(b"*") {
+                lhs = lhs.wrapping_mul(self.parse_unary()?);
+            } else if self.eat(b"/") {
+                let rhs = self.parse_unary()?;
+                lhs = lhs.checked_div(rhs)?;
+            } else if self.eat(b"%") {
+                let rhs = self.parse_unary()?;
+                lhs = lhs.checked_rem(rhs)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<i64> {
+        if self.eat(b"-") {
+            return Some(self.parse_unary()?.wrapping_neg());
+        }
+        if self.eat(b"+") {
+            return self.parse_unary();
+        }
+        if self.eat(b"!") {
+            return Some(i64::from(self.parse_unary()? == 0));
+        }
+        if self.eat(b"~") {
+            return Some(!self.parse_unary()?);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<i64> {
+        if self.eat(b"(") {
+            let v = self.parse_or_or()?;
+            if !self.eat(b")") {
+                return None;
+            }
+            return Some(v);
+        }
+        let b = self.peek()?;
+        if b.is_ascii_digit() {
+            let start = self.pos;
+            while self.pos < self.src.len()
+                && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let tok = std::str::from_utf8(&self.src[start..self.pos]).ok()?;
+            let clean = tok.replace('_', "");
+            if let Some(hex) = clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+            {
+                i64::from_str_radix(hex, 16).ok()
+            } else {
+                clean.parse::<i64>().ok()
+            }
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = self.pos;
+            while self.pos < self.src.len()
+                && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let ident = std::str::from_utf8(&self.src[start..self.pos]).ok()?;
+            self.defines.get(ident).copied()
+        } else {
+            None
+        }
+    }
 }
 
 fn parse_macro_header(rest: &str) -> Option<MacroDef> {
