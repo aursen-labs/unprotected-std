@@ -106,6 +106,22 @@ error, while `.ascii` and `DEF_STR` stay untouched).
 - **Derived clobber analysis** scans actual `.macro` bodies (ignoring fail-only `exit` paths such as `STD_FAIL`) and errors if a named alias is read after a raw write to its register or after a macro/`call` that clobbers it.
 - **Control-flow joins:** use `.live <name>` (or `.rebind <name> = rN`) at join labels where linear source order would otherwise report a clobber from another branch (emits a comment only, zero CU).
 - **Macro-argument aliasing lint** symbolically traces macro bodies to catch hazardous register overlaps (e.g. passing `r0` as `\tmp` to `STD_REQUIRE_MEM_EQ32` or overlapping scratch/source registers) while allowing safe patterns such as `STD_CHECKED_MUL r6, r6, err, r1`.
+- **Load/store width checking** verifies that `ldxb`/`ldxh`/`ldxw`/`ldxdw` and `stx*`/`st*` widths match typed scalar struct, header, and `.frame` fields (use an explicit `+ offset` to slice raw bytes).
+
+### Named macro arguments & `pda.seeds`
+
+Any non-variadic macro call can pass arguments by parameter name (`param: value`, matching the `.macro` parameter list) to prevent swapped CPI accounts while staying 1 source line -> 1 lowered line:
+
+```asm
+spl.transfer src: vault, dst: taker_ata_a, auth: escrow, token_prog: tokprog, amount: r0, signers: signers, nsigners: cpi.sig_n
+```
+
+`pda.seeds` builds a complete PDA seed array on one line by synthesizing a helper macro into `_charybdis_prelude.inc` (auto-chunking strings up to 32 bytes into 8-byte staging writes without `.rodata`, pointing directly at `<acct>.key` / `[sp.<slot>]` / `[acct.data.<field>]` / `[mem]:len`, and staging scalar registers `<reg>:u8|u16|u32|u64`):
+
+```asm
+pda.seeds seeds=r1, stage=r2, r0, "escrow", maker.key, [escrow.data.seed], [escrow.data.bump]
+pda.check seeds, 4, pid, escrow, err.invalid_seeds
+```
 
 ## Config
 

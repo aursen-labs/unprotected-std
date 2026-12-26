@@ -2365,3 +2365,165 @@ fn compile_time_guards_and_cli_behavior() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Execute Phase 3 `pda.seeds` (with a 29-byte auto-chunked string seed,
+/// account key, typed `[sp.id]` stack seed, and scalar `bump:u8` register seed)
+/// plus named macro arguments under real Mollusk SVM.
+#[test]
+fn phase3_pda_seeds_long_string_and_named_args() {
+    if Command::new("sbpf").arg("--version").output().is_err() {
+        assert!(
+            env::var_os("CI").is_none(),
+            "sbpf must be on PATH in CI (refusing to silently skip execution tests)"
+        );
+        return;
+    }
+
+    let program_src = r#"
+.use std.lib
+
+.struct VaultState
+  id:   u64
+  bump: u8
+.end
+
+.accounts InitAccts
+  payer
+  pda VaultState
+  system_program
+.end
+
+.globl entrypoint
+entrypoint:
+  DISPATCH ix_init, ix_check
+
+# 0: Find canonical PDA with 29-byte string seed + payer.key + [sp.id],
+#    create account using named macro args, and store (id, bump).
+.proc ix_init, InitAccts
+  .frame
+    id:   u64
+    pid:  u64
+  .end
+  require.num_accounts r1, InitAccts.len, err.not_enough_account_keys
+  require.ix_data_len r2, 9, err.invalid_instruction_data
+  ldxdw r0, [r2 + 1]
+  stxdw [sp.id], r0
+  stxdw [sp.pid], r5
+
+  acct.load accts, payer=r6, pda=r7, sys=r8
+  require.signer payer, err.missing_required_signatures
+  require.system_program sys, err.incorrect_program_id, r4
+
+  ldxdw pid=r9, [sp.pid]
+  pda.seeds seeds=r1, stage=r2, r0, "charybdis-long-pda-seed-29byt", payer.key, [sp.id]
+  pda.find seeds, 3, pid, pda, err.invalid_seeds, err.invalid_seeds
+
+  pda.bump bump=r4
+  pda.seeds seeds=r1, stage=r2, r0, "charybdis-long-pda-seed-29byt", payer.key, [sp.id], bump:u8
+  sys.create_account_allow_prefund payer: payer, new: pda, sysprog: sys, lamports: 2000000, space: VaultState.size, ownerp: pid, seeds: seeds, nseeds: 4
+
+  ldxdw r3, [sp.id]
+  stxdw [pda.data.id], r3
+  pda.bump r3
+  stxb [pda.data.bump], r3
+  mov64 r0, 0
+  exit
+
+# 1: Verify PDA via fast sha256 using zero-copy [pda.data.id] + [pda.data.bump]
+.proc ix_check, InitAccts
+  .frame
+    pid: u64
+  .end
+  stxdw [sp.pid], r5
+  acct.load accts, payer=r6, pda=r7, sys=r8
+  pda.seeds seeds=r1, stage=r2, r0, "charybdis-long-pda-seed-29byt", payer.key, [pda.data.id], [pda.data.bump]
+  ldxdw pid=r3, [sp.pid]
+  pda.check seeds, 4, pid, pda, err.invalid_seeds
+  mov64 r0, 0
+  exit
+"#;
+
+    let dir = env::temp_dir().join(format!("charybdis-phase3-exec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/p3")).unwrap();
+    fs::write(dir.join("src/p3/p3.s"), program_src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "phase3 build failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let elf = fs::read(dir.join("deploy/p3.so")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let mollusk = mollusk(&elf);
+    let seed_id = 0x0102_0304_0506_0708u64;
+    let (pda, bump) = Pubkey::find_program_address(
+        &[
+            b"charybdis-long-pda-seed-29byt",
+            OWNER.as_ref(),
+            &seed_id.to_le_bytes(),
+        ],
+        &PROGRAM_ID,
+    );
+
+    let mut init_data = vec![0u8];
+    init_data.extend_from_slice(&seed_id.to_le_bytes());
+    let init_res = mollusk.process_instruction(
+        &instruction(init_data, true, pda),
+        &[
+            (OWNER, wallet(10_000_000)),
+            (pda, wallet(1)), // 1-lamport prefunded
+            (system_program::ID, system_account()),
+        ],
+    );
+    assert_eq!(
+        init_res.program_result,
+        ProgramResult::Success,
+        "phase3 init: {:?}",
+        init_res.raw_result
+    );
+    let created = init_res.get_account(&pda).unwrap().clone();
+    assert_eq!(created.owner, PROGRAM_ID);
+    assert_eq!(created.lamports, 2_000_001);
+    assert_eq!(created.data.len(), 9);
+    assert_eq!(read_u64_le(&created.data, 0), seed_id);
+    assert_eq!(created.data[8], bump);
+
+    // Check path with stored [pda.data.id] + [pda.data.bump]
+    let check_res = mollusk.process_instruction(
+        &instruction(vec![1], true, pda),
+        &[
+            (OWNER, wallet(10_000_000)),
+            (pda, created.clone()),
+            (system_program::ID, system_account()),
+        ],
+    );
+    assert_eq!(
+        check_res.program_result,
+        ProgramResult::Success,
+        "phase3 check: {:?}",
+        check_res.raw_result
+    );
+
+    // Tampered bump in [pda.data.bump] must fail with InvalidSeeds
+    let mut bad_pda = created;
+    bad_pda.data[8] = bump.wrapping_add(1);
+    let bad_res = mollusk.process_instruction(
+        &instruction(vec![1], true, pda),
+        &[
+            (OWNER, wallet(10_000_000)),
+            (pda, bad_pda),
+            (system_program::ID, system_account()),
+        ],
+    );
+    assert_eq!(
+        bad_res.program_result,
+        ProgramResult::Failure(ProgramError::InvalidSeeds)
+    );
+}

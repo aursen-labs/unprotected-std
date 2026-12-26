@@ -66,7 +66,12 @@ pub fn expand(
         active_section: ".text".to_string(),
         out,
     };
-    expander.module(&lowered, "<input>", "<input>", None, &BTreeSet::new())?;
+    let merged_source = if lowered.generated_prelude.is_empty() {
+        lowered.source
+    } else {
+        inject_after_uses(&lowered.source, &lowered.generated_prelude)
+    };
+    expander.module(&merged_source, "<input>", "<input>", None, &BTreeSet::new())?;
     Ok(expander.out)
 }
 
@@ -151,11 +156,16 @@ pub fn expand_with_prelude(
     }
     macro_table.ingest(&expander.out);
     macro_table.ingest(&body);
-    let mut body = lower::lower_and_check(&body, &macro_table, &find_builtin_module)?;
+    let lowered = lower::lower_and_check(&body, &macro_table, &find_builtin_module)?;
+    let mut body = lowered.source;
+    if !lowered.generated_prelude.is_empty() {
+        expander.out.push_str(&lowered.generated_prelude);
+    }
 
     if !has_use {
-        let needs_defines = !defines.is_empty() && words(&body).any(|w| defines.contains_key(w));
-        if !needs_defines {
+        let needs_prelude = !lowered.generated_prelude.is_empty()
+            || (!defines.is_empty() && words(&body).any(|w| defines.contains_key(w)));
+        if !needs_prelude {
             return Ok(Expanded {
                 source: body,
                 prelude: String::new(),
@@ -170,6 +180,29 @@ pub fn expand_with_prelude(
         source: body,
         prelude: expander.out,
     })
+}
+
+/// Insert synthesized helper macros right after the last top-level `.use`
+/// line so flat `expand()` emits them after any imported `std.*` definitions.
+fn inject_after_uses(src: &str, generated: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let insert_at = lines
+        .iter()
+        .rposition(|l| is_use(l.trim()))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut out = String::with_capacity(src.len() + generated.len() + 16);
+    for (i, line) in lines.iter().enumerate() {
+        if i == insert_at {
+            out.push_str(generated);
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if insert_at == lines.len() {
+        out.push_str(generated);
+    }
+    out
 }
 
 fn collect_top_level_prelude(
@@ -2184,8 +2217,8 @@ entrypoint:
         let err = expand(add_src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
         assert!(err.contains("untyped"), "{err}");
 
-        // `ldxb tag=r7, [sp.owner]` loads 1 byte, NOT an Account pointer
-        let ldxb_src = "\
+        // `ldxb tag=r7, [sp.owner]` is caught immediately by the load-width check
+        let ldxb_bad_width = "\
 .use std.lib
 .accounts Accts
   owner
@@ -2195,6 +2228,25 @@ entrypoint:
     owner: Account
   .end
   ldxb tag=r7, [sp.owner]
+  exit
+";
+        let err = expand(ldxb_bad_width, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("does not match field") && err.contains("ldxdw"),
+            "{err}"
+        );
+
+        // Explicit byte slice `ldxb tag=r7, [sp.owner + 0]` loads 1 byte, NOT an Account pointer
+        let ldxb_src = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_test, Accts
+  .frame
+    owner: Account
+  .end
+  ldxb tag=r7, [sp.owner + 0]
   ldxdw r0, [tag.lamports]
   exit
 ";
@@ -2516,5 +2568,340 @@ skip_\\@:
             expand(&src, &crate::modules(vec![]), &BTreeMap::new())
                 .unwrap_or_else(|e| panic!("expected safe call `{call_line}` to pass, got: {e}"));
         }
+    }
+
+    #[test]
+    fn named_macro_args_reorder_and_preserve_safety_checks() {
+        // Out-of-order named args, mixed positional+named, and named+inline rebind
+        let src = "\
+.use std.lib
+.accounts Accts
+  owner
+  vault
+  sys
+.end
+.proc ix_test, Accts
+  acct.load accts, owner=r6, vault=r7, sys=r8
+  ldxdw amount=r9, [r2 + 1]
+  sys.transfer lamports: amount, sysprog: sys, to: vault, from: owner
+  pda.begin stage: stage=r2, seeds: seeds=r1
+  spl.transfer owner, vault, auth: owner, token_prog: sys, amount: amount, signers: 0, nsigners: 0
+  mov64 r0, 0
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(
+            exp.source.contains("STD_SYS_TRANSFER r6, r7, r8, r9"),
+            "{}",
+            exp.source
+        );
+        assert!(
+            exp.source.contains("STD_PDA_BEGIN r1, r2"),
+            "{}",
+            exp.source
+        );
+        assert!(
+            exp.source
+                .contains("STD_SPL_TRANSFER r6, r7, r6, r8, r9, 0, 0"),
+            "{}",
+            exp.source
+        );
+
+        // Static aliasing lint still fires through named arguments
+        let bad_alias = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  require.mem_eq32 base1: r6, disp1: 0, base2: r7, disp2: 0, err: err.invalid_argument, tmp: r0
+  exit
+";
+        let err = expand(bad_alias, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("r0"), "{err}");
+
+        // Unknown parameter name lists valid params
+        let bad_param = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  sys.transfer sender: r6, to: r7, sysprog: r8, lamports: r9
+  exit
+";
+        let err = expand(bad_param, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("no parameter `sender`") && err.contains("from"),
+            "{err}"
+        );
+
+        // Duplicate parameter (positional + named)
+        let dup_param = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  sys.transfer r6, from: r6, to: r7, sysprog: r8, lamports: r9
+  exit
+";
+        let err = expand(dup_param, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("duplicate argument for parameter `from`"),
+            "{err}"
+        );
+
+        // Missing required parameter
+        let missing_param = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  sys.transfer from: r6, to: r7, sysprog: r8
+  exit
+";
+        let err = expand(missing_param, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("missing required parameter") && err.contains("lamports"),
+            "{err}"
+        );
+
+        // Positional after named
+        let pos_after = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  sys.transfer from: r6, r7, sysprog: r8, lamports: r9
+  exit
+";
+        let err = expand(pos_after, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("cannot follow named arguments"), "{err}");
+
+        // Named argument on raw CPU instruction rejected
+        let on_insn = "\
+.globl entrypoint
+entrypoint:
+  mov64 dst: r0, src: 0
+  exit
+";
+        let err = expand(on_insn, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("only supported on macro calls"), "{err}");
+
+        // Named argument on variadic macro rejected
+        let on_vararg = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  DISPATCH instruction1: ix_a
+ix_a:
+  exit
+";
+        let err = expand(on_vararg, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("variadic macro"), "{err}");
+
+        // Two-arg pair bound to single named parameter rejected
+        let pair_in_named = "\
+.use std.lib
+.struct S
+  key: pubkey
+.end
+.accounts A
+  acc S
+.end
+.proc ix_t, A
+  acct.load accts, acc=r6
+  std.memcpy32 dst: acc.data.key, doff: 0, src: r7, soff: 0, tmp: r3
+  exit
+";
+        let err = expand(pair_in_named, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("two-argument"), "{err}");
+    }
+
+    #[test]
+    fn pda_seeds_lowers_1_to_1_and_chunks_long_strings() {
+        let src = "\
+.use std.lib
+.struct State
+  seed: u64
+  bump: u8
+.end
+.accounts Accts
+  owner
+  state State
+.end
+.proc ix_test, Accts
+  .frame
+    id: u64
+  .end
+  acct.load accts, owner=r6, state=r7
+  ldxb bump=r8, [state.data.bump]
+  pda.seeds seeds=r1, stage=r2, r0, \"charybdis_long_seed_25_bb\", owner.key, [sp.id], [state.data.seed], [r9 + 1]:4, bump:u8
+  pda.check seeds, 6, r5, state, err.invalid_seeds
+  mov64 r0, 0
+  exit
+";
+        let exp = expand_with_prelude(
+            src,
+            "_charybdis_prelude.inc",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exp.source.lines().count(), src.lines().count());
+        assert!(exp.source.contains("__charybdis_pda_seeds_0 r1, r2, r0"));
+        assert!(
+            exp.prelude
+                .contains(".macro __charybdis_pda_seeds_0 _seeds, _stage, _tmp")
+        );
+        // 25-byte string -> 3x8-byte lddw/stxdw + 1-byte stb, zero .rodata
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 8], 25"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 24], 32"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 40], 8"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 56], 8"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 72], 4"),
+            "{}",
+            exp.prelude
+        );
+        assert!(
+            exp.prelude.contains("stdw [\\_seeds + 88], 1"),
+            "{}",
+            exp.prelude
+        );
+        let generated = exp
+            .prelude
+            .split(".macro __charybdis_pda_seeds_0")
+            .nth(1)
+            .unwrap();
+        assert!(!generated.contains(".rodata"), "{generated}");
+
+        // Flat expand() also injects the generated helper macro cleanly
+        let flat = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+        assert!(flat.contains(".macro __charybdis_pda_seeds_0"));
+        assert!(flat.contains("__charybdis_pda_seeds_0 r1, r2, r0"));
+
+        // Error: string > 32 bytes
+        let too_long = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  pda.seeds r1, r2, r0, \"012345678901234567890123456789012\"
+  exit
+";
+        let err = expand(too_long, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("1..=32 bytes"), "{err}");
+
+        // Error: seed reads register overwritten by pda.seeds (r2 is stage)
+        let bad_overlap = "\
+.use std.lib
+.accounts Accts
+  owner
+.end
+.proc ix_t, Accts
+  ldxdw owner=r2, [accts.owner]
+  pda.seeds seeds=r1, stage=r2, r0, \"x\", owner.key
+  exit
+";
+        let err = expand(bad_overlap, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("overwritten by `pda.seeds`"), "{err}");
+
+        // Error: untyped memory operand without explicit `:len`
+        let untyped_mem = "\
+.use std.lib
+.globl entrypoint
+entrypoint:
+  pda.seeds r1, r2, r0, [r9 + 8]
+  exit
+";
+        let err = expand(untyped_mem, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("explicit byte length"), "{err}");
+
+        // Error: missing std.pda
+        let no_pda = "\
+.globl entrypoint
+entrypoint:
+  pda.seeds r1, r2, r0, \"ok\"
+  exit
+";
+        let err = expand(no_pda, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("requires `std.pda`"), "{err}");
+    }
+
+    #[test]
+    fn load_store_width_matches_typed_fields() {
+        let header = "\
+.use std.lib
+.struct Item
+  flag: u8
+  tag:  u16
+  cnt:  u32
+  amt:  u64
+  key:  pubkey
+  tiny: [u8; 3]
+.end
+.accounts A
+  item Item
+.end
+.proc ix_t, A
+  .frame
+    slot64: u64
+  .end
+  acct.load accts, item=r6
+";
+        // Bad scalar widths must fail with a suggestion
+        let bad_cases = [
+            ("ldxw r0, [item.data.amt]", "ldxdw"),
+            ("ldxdw r0, [item.data.flag]", "ldxb"),
+            ("ldxdw r0, [item.data.tag]", "ldxh"),
+            ("ldxdw r0, [item.data.cnt]", "ldxw"),
+            ("stw [item.data.amt], 1", "stdw"),
+            ("stxdw [item.data.cnt], r0", "stxw"),
+            ("ldxw r0, [item.lamports]", "ldxdw"),
+            ("ldxdw r0, [item.is_signer]", "ldxb"),
+            ("ldxw r0, [sp.slot64]", "ldxdw"),
+            ("ldxw r0, [item.data.tiny]", "exceeds"),
+        ];
+        for (stmt, want) in bad_cases {
+            let src = format!("{header}  {stmt}\n  exit\n");
+            let err = expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .expect_err(&format!("expected width error for `{stmt}`"));
+            assert!(
+                err.contains(want),
+                "for `{stmt}` expected `{want}` in `{err}`"
+            );
+        }
+
+        // Valid widths + multi-byte word access + explicit offset slicing must pass
+        let ok_src = format!(
+            "{header}\
+  ldxb r0, [item.data.flag]
+  ldxh r0, [item.data.tag]
+  ldxw r0, [item.data.cnt]
+  ldxdw r0, [item.data.amt]
+  ldxdw r0, [item.data.key]
+  ldxb r0, [item.data.amt + 0]
+  ldxh r0, [item.data.tiny]
+  stxdw [sp.slot64], r0
+  exit
+"
+        );
+        expand(&ok_src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
     }
 }

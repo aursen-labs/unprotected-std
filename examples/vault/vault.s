@@ -28,7 +28,7 @@ entrypoint:
   require.system_program system_program, err.incorrect_program_id, r4
 
   ldxdw amount=r9, [r2 + 1]
-  sys.transfer owner, vault, system_program, amount
+  sys.transfer from: owner, to: vault, sysprog: system_program, lamports: amount
 
   mov64 r0, 0
   exit

@@ -133,13 +133,7 @@ entrypoint:
 
   # Find canonical PDA for ["escrow", maker.key, seed]
   ldxdw pid=r9, [sp.pid]
-  pda.begin seeds=r1, stage=r2
-  pda.stage8 stage, 0, "escrow", r0
-  pda.seed_staged seeds, 0, stage, 0, 6, r0
-  pda.seed_key seeds, 16, maker, r0
-  ldxdw r0, [sp.seed]
-  stxdw [stage + 8], r0
-  pda.seed_staged seeds, 32, stage, 8, 8, r0
+  pda.seeds seeds=r1, stage=r2, r0, "escrow", maker.key, [sp.seed]
   pda.find seeds, 3, pid, escrow, err.invalid_seeds, err.invalid_seeds
 
   # Compute exact rent top-up = max(0, rent_min - escrow.lamports) so a
@@ -162,7 +156,7 @@ mk_save_topup:
   ldxdw accts=r4, [sp.accts]
   ldxdw sysprog=r8, [accts.system_program]
   ldxdw r0, [sp.topup]
-  sys.create_account_allow_prefund maker, escrow, sysprog, r0, Escrow.size, pid, seeds, 4
+  sys.create_account_allow_prefund payer: maker, new: escrow, sysprog: sysprog, lamports: r0, space: Escrow.size, ownerp: pid, seeds: seeds, nseeds: 4
 
   # Initialize Escrow account state (including bound vault pubkey)
   stb [escrow.data.disc], ESCROW_DISC_VAL
@@ -185,7 +179,7 @@ mk_save_topup:
   ldxdw maker_ata_a=r7, [accts.maker_ata_a]
   ldxdw tokprog=r9, [accts.token_program]
   ldxdw deposit=r5, [sp.deposit]
-  spl.transfer maker_ata_a, vault, maker, tokprog, deposit, 0, 0
+  spl.transfer src: maker_ata_a, dst: vault, auth: maker, token_prog: tokprog, amount: deposit, signers: 0, nsigners: 0
 
   mov64 r0, 0
   exit
@@ -262,15 +256,7 @@ mk_save_topup:
   require.mem_eq32 maker_ata_b.data.owner, maker.key, err.illegal_owner, r1
 
   # Fast sha256 PDA check (~150 CU) — seed array stays intact for CPI signing
-  pda.begin seeds=r1, stage=r2
-  pda.stage8 stage, 0, "escrow", r0
-  pda.seed_staged seeds, 0, stage, 0, 6, r0
-  pda.seed_key seeds, 16, maker, r0
-  ldxdw r0, [escrow.data.seed]
-  stxdw [stage + 8], r0
-  pda.seed_staged seeds, 32, stage, 8, 8, r0
-  ldxb bump=r4, [escrow.data.bump]
-  pda.seed_bump seeds, 48, stage, 16, bump, r0
+  pda.seeds seeds=r1, stage=r2, r0, "escrow", maker.key, [escrow.data.seed], [escrow.data.bump]
   ldxdw pid=r3, [sp.pid]
   pda.check seeds, 4, pid, escrow, err.invalid_seeds
 
@@ -284,7 +270,7 @@ mk_save_topup:
   ldxdw taker_ata_b=r1, [accts.taker_ata_b]
   ldxdw maker_ata_b=r2, [accts.maker_ata_b]
   ldxdw receive=r5, [sp.receive]
-  spl.transfer taker_ata_b, maker_ata_b, taker, tokprog, receive, 0, 0
+  spl.transfer src: taker_ata_b, dst: maker_ata_b, auth: taker, token_prog: tokprog, amount: receive, signers: 0, nsigners: 0
 
   # 2. Transfer Mint A: vault -> taker_ata_a, signed by escrow PDA
   ldxdw accts=r4, [sp.accts]
@@ -292,13 +278,13 @@ mk_save_topup:
   ldxdw taker_ata_a=r2, [accts.taker_ata_a]
   cpi.signers_ptr signers=r5
   ldxdw r0, [sp.deposit]
-  spl.transfer vault, taker_ata_a, escrow, tokprog, r0, signers, cpi.sig_n
+  spl.transfer src: vault, dst: taker_ata_a, auth: escrow, token_prog: tokprog, amount: r0, signers: signers, nsigners: cpi.sig_n
 
   # 3. Close vault -> maker, signed by escrow PDA
   ldxdw accts=r4, [sp.accts]
   ldxdw vault=r1, [accts.vault]
   cpi.signers_ptr signers=r5
-  spl.close_account vault, maker, escrow, tokprog, signers, cpi.sig_n
+  spl.close_account acct: vault, dst: maker, auth: escrow, token_prog: tokprog, signers: signers, nsigners: cpi.sig_n
 
   # 4. Close escrow PDA -> maker (zeroes data, drains rent, assigns System)
   acct.close escrow, maker, err.invalid_argument
@@ -354,15 +340,7 @@ mk_save_topup:
   require.writable maker_ata_a, err.invalid_argument
 
   # Fast sha256 PDA check — seed array stays intact for CPI signing
-  pda.begin seeds=r1, stage=r2
-  pda.stage8 stage, 0, "escrow", r0
-  pda.seed_staged seeds, 0, stage, 0, 6, r0
-  pda.seed_key seeds, 16, maker, r0
-  ldxdw r0, [escrow.data.seed]
-  stxdw [stage + 8], r0
-  pda.seed_staged seeds, 32, stage, 8, 8, r0
-  ldxb bump=r4, [escrow.data.bump]
-  pda.seed_bump seeds, 48, stage, 16, bump, r0
+  pda.seeds seeds=r1, stage=r2, r0, "escrow", maker.key, [escrow.data.seed], [escrow.data.bump]
   ldxdw pid=r3, [sp.pid]
   pda.check seeds, 4, pid, escrow, err.invalid_seeds
 
@@ -375,11 +353,11 @@ mk_save_topup:
   ldxdw maker_ata_a=r2, [accts.maker_ata_a]
   cpi.signers_ptr signers=r5
   ldxdw r0, [sp.deposit]
-  spl.transfer vault, maker_ata_a, escrow, tokprog, r0, signers, cpi.sig_n
+  spl.transfer src: vault, dst: maker_ata_a, auth: escrow, token_prog: tokprog, amount: r0, signers: signers, nsigners: cpi.sig_n
 
   # 2. Close vault -> maker, signed by escrow PDA
   cpi.signers_ptr signers=r5
-  spl.close_account vault, maker, escrow, tokprog, signers, cpi.sig_n
+  spl.close_account acct: vault, dst: maker, auth: escrow, token_prog: tokprog, signers: signers, nsigners: cpi.sig_n
 
   # 3. Close escrow PDA -> maker
   acct.close escrow, maker, err.invalid_argument
