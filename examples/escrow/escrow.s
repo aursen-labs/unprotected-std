@@ -1,4 +1,4 @@
-# SPL Token Escrow example on unprotected-std std: Make, Take, and Refund.
+# SPL Token Escrow example on unprotected-std: Make, Take, and Refund.
 #
 # PDA seeds: ["escrow", maker.key (32), seed (8 LE), bump (1)]
 #

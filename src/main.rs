@@ -203,6 +203,10 @@ fn config() -> Result<BTreeMap<String, i64>> {
     if path.is_file() {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         defines.extend(parse_config(&text).map_err(|e| format!("{}: {e}", path.display()))?);
+    } else if Path::new("charybdis.toml").is_file() {
+        // The project's former name: defaulting here would silently change the
+        // target version and ABI.
+        return Err("charybdis.toml is no longer read; rename it to unprotected-std.toml".into());
     }
     Ok(defines)
 }

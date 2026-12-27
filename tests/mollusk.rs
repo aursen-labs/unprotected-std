@@ -2370,6 +2370,54 @@ fn compile_time_guards_and_cli_behavior() {
         "entrypoint must stay on line 6: {emitted}"
     );
     let _ = fs::remove_dir_all(&dir);
+
+    // 5. `unprotected-std.toml` is what sets the defines, a leftover
+    // `charybdis.toml` is an error, and `clean` removes the work tree
+    let dir = env::temp_dir().join(format!("unprotected-std-config-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/p")).unwrap();
+    fs::write(
+        dir.join("src/p/p.s"),
+        ".use std.input\n.globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n",
+    )
+    .unwrap();
+    let run = |arg: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
+            .arg(arg)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stderr)
+    };
+    let (old, new) = (dir.join("charybdis.toml"), dir.join("unprotected-std.toml"));
+    let work = dir.join(".unprotected-std");
+
+    // Neither value is the default, so a config that is not read shows up
+    fs::write(&old, "sbpf_version = \"v0\"\nabi = 0\n").unwrap();
+    let (ok, stderr) = run("build");
+    assert!(
+        !ok && stderr.contains("rename it to unprotected-std.toml"),
+        "unexpected stderr: {stderr}"
+    );
+
+    fs::rename(&old, &new).unwrap();
+    let (ok, stderr) = run("build");
+    assert!(ok, "{stderr}");
+    let prelude = fs::read_to_string(
+        work.join(dir.file_name().unwrap())
+            .join("src/p/_unprotected_std_prelude.inc"),
+    )
+    .unwrap();
+    assert!(
+        prelude.contains(".equ SBPF_VERSION, 0\n") && prelude.contains(".equ ABI, 0\n"),
+        "{prelude}"
+    );
+
+    let (ok, stderr) = run("clean");
+    assert!(ok, "{stderr}");
+    assert!(!work.exists(), "clean must remove .unprotected-std");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Execute Phase 3 `pda.seeds` (with a 29-byte auto-chunked string seed,
