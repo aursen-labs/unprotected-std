@@ -809,11 +809,181 @@ fn stdlib_math_checked_and_mul_div() {
     assert_eq!(ok_u64(10, 100, 200, 50), 400);
     assert_eq!(ok_u64(10, 100, 201, 50), 402);
     assert_eq!(ok_u64(10, 100, 201, 51), 395);
+    // Exact division in MUL_DIV_CEIL on wide path (must NOT round up or overflow)
+    assert_eq!(ok_u64(10, 0, 123, 7), 0);
+    assert_eq!(ok_u64(10, u64::MAX, 0, 1u64 << 40), 0);
+    assert_eq!(ok_u64(10, u64::MAX, 1, 1), u64::MAX);
+    assert_eq!(ok_u64(10, u64::MAX, 1, 2), 1u64 << 63);
+    assert_eq!(
+        ok_u64(10, u64::MAX, 0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        u64::MAX
+    );
+    assert_eq!(
+        ok_u64(10, u64::MAX, 1_000_000_000_000, 1_000_000_000_000),
+        u64::MAX
+    );
+    assert_eq!(ok_u64(10, 1u64 << 47, 1u64 << 48, 1u64 << 32), 1u64 << 63);
+
+    // Knuth Algorithm D / divlu_norm corner cases:
+    // - q1 starts at 2^32 + 1 (2 decrements, rhat >= 2^32)
+    // - s = 0..=31 across every leading-zero count in top 32 bits
+    // - floor == u64::MAX with rem > 0 (succeeds for floor, overflows for ceil)
+    let corner_cases = [
+        (u64::MAX, 0x8000_0000_ffff_ffff, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0000_ffff_fffe, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0000_ffff_fffd, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0001_0000_0000, 0x8000_0001_0000_0001),
+        (u64::MAX, 0x8000_0000_8000_0000, 0x8000_0000_ffff_ffff),
+        (
+            0xffff_ffff_ffff_fffe,
+            0x4000_0000_ffff_fffe,
+            0x4000_0000_ffff_ffff,
+        ),
+        (
+            0xffff_ffff_ffff_fffe,
+            0x0000_0001_ffff_fffe,
+            0x0000_0001_ffff_ffff,
+        ),
+        (u64::MAX, 1u64 << 32, (1u64 << 32) + 1),
+        (u64::MAX, (1u64 << 32) - 1, 1u64 << 32),
+        (0x0000_ffff_ffff_0000, 0x0000_ffff_ffff_0000, 0x1_0000_0000),
+        // Digit 2: q0 starts at 2^32 + 1 and corrections reach rhat >= 2^32
+        (1u64 << 32, 0x8000_0000_ffff_fffe, 0x8000_0000_ffff_ffff),
+        // Worst-case wide path: 4 clz steps + 2 corrections in both digits
+        (0xc7d3_2fbc_ec49_6f67, 0x0105_dd9a_61df, 0x0105_dd9a_61e5),
+    ];
+    for (a, b, d) in corner_cases {
+        let want = ((a as u128 * b as u128) / d as u128) as u64;
+        assert_eq!(
+            ok_u64(9, a, b, d),
+            want,
+            "corner mul_div({a:#x}, {b:#x}, {d:#x})"
+        );
+        let want_ceil = ((a as u128 * b as u128).div_ceil(d as u128)) as u64;
+        assert_eq!(
+            ok_u64(10, a, b, d),
+            want_ceil,
+            "corner mul_div_ceil({a:#x}, {b:#x}, {d:#x})"
+        );
+    }
+
+    // Sweep every leading-zero shift s in 0..=31 for denom >= 2^32
+    for s in 0u32..32 {
+        let d = (1u64 << (63 - s)) | 0x0000_0000_dead_beefu64.wrapping_shr(s.min(16)) | 1;
+        let a = u64::MAX - (s as u64) * 17;
+        let b = d.saturating_sub(1);
+        let prod = a as u128 * b as u128;
+        assert_eq!(ok_u64(9, a, b, d), (prod / d as u128) as u64, "shift s={s}");
+        assert_eq!(
+            ok_u64(10, a, b, d),
+            prod.div_ceil(d as u128) as u64,
+            "shift ceil s={s}"
+        );
+    }
+
+    // Deterministic xorshift64* stress sweep across wide 128/64 cases
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    for i in 0..120 {
+        let shift = (i % 32) as u32;
+        let d = ((next_u64() | (1u64 << 63)) >> shift).max(1u64 << 32);
+        let a = next_u64() | (1u64 << 32);
+        let b = next_u64() % d;
+        let prod = a as u128 * b as u128;
+        let want = (prod / d as u128) as u64;
+        assert_eq!(
+            ok_u64(9, a, b, d),
+            want,
+            "rng#{i} mul_div({a:#x}, {b:#x}, {d:#x})"
+        );
+        let want_ceil = prod.div_ceil(d as u128);
+        if want_ceil <= u64::MAX as u128 {
+            assert_eq!(
+                ok_u64(10, a, b, d),
+                want_ceil as u64,
+                "rng#{i} mul_div_ceil({a:#x}, {b:#x}, {d:#x})"
+            );
+        }
+    }
+
+    // floor == u64::MAX with rem > 0: floor succeeds, ceil overflows!
+    assert_eq!(
+        ok_u64(9, (1u64 << 63) + 1, u64::MAX - 1, 1u64 << 63),
+        u64::MAX
+    );
+    fail(10, (1u64 << 63) + 1, u64::MAX - 1, 1u64 << 63);
+
     // Overflow & div-by-zero
     fail(9, u64::MAX, u64::MAX, 1);
     fail(9, 10, 20, 0);
     fail(10, u64::MAX, u64::MAX, u64::MAX - 1);
     fail(10, 10, 20, 0);
+    fail(10, 1u64 << 48, 1u64 << 48, 1u64 << 32);
+
+    // Verify CU budgets across all four paths of MUL_DIV / MUL_DIV_CEIL plus
+    // WIDENING_MUL (totals include ~137 CU fixture dispatch + return_data overhead).
+    for (label, op, a, b, d, max_cu) in [
+        ("wmul", 8u8, u64::MAX, u64::MAX, 0u64, 165u64),
+        ("mul_div p1 (32-bit)", 9, 1_000, 333, 10_000, 155),
+        ("mul_div p2 (hi==0)", 9, 1u64 << 33, 1_000_000, 7, 175),
+        ("mul_div p3 (d<2^32)", 9, u64::MAX, 9_999, 10_000, 190),
+        (
+            "mul_div p4 (s=0)",
+            9,
+            0xffff_ffff_ffff_fffe,
+            0x8000_0000_0000_0001,
+            0x8000_0000_0000_0003,
+            210,
+        ),
+        (
+            "mul_div p4 (s=24)",
+            9,
+            u64::MAX - 7,
+            1_000_000_000_000,
+            1_000_000_000_001,
+            230,
+        ),
+        (
+            "mul_div p4 (worst)",
+            9,
+            0xc7d3_2fbc_ec49_6f67,
+            0x0105_dd9a_61df,
+            0x0105_dd9a_61e5,
+            280,
+        ),
+        ("mul_div_ceil p1 (32-bit)", 10, 1_000, 333, 10_000, 155),
+        ("mul_div_ceil p2 (hi==0)", 10, 1u64 << 33, 1_000_000, 7, 178),
+        ("mul_div_ceil p3 (d<2^32)", 10, u64::MAX, 9_999, 10_000, 192),
+        (
+            "mul_div_ceil p4 (s=0)",
+            10,
+            0xffff_ffff_ffff_fffe,
+            0x8000_0000_0000_0001,
+            0x8000_0000_0000_0003,
+            215,
+        ),
+        (
+            "mul_div_ceil p4 (worst)",
+            10,
+            0xc7d3_2fbc_ec49_6f67,
+            0x0105_dd9a_61df,
+            0x0105_dd9a_61e5,
+            285,
+        ),
+    ] {
+        let res = run(op, a, b, d);
+        assert_eq!(res.program_result, ProgramResult::Success, "{label}");
+        assert!(
+            res.compute_units_consumed <= max_cu,
+            "{label} ({a:#x}, {b:#x}, {d:#x}) consumed {} CU, expected <= {max_cu}",
+            res.compute_units_consumed
+        );
+    }
 
     // 11: STD_CHECKED_ADD r6, r6 (same-register aliasing)
     assert_eq!(ok_u64(11, 0, 0, 0), 0);
@@ -844,12 +1014,23 @@ fn stdlib_sysvars_and_rent_min_balance() {
     mollusk.sysvars.clock.unix_timestamp = 1_700_000_000;
     mollusk.sysvars.last_restart_slot.last_restart_slot = 99_999;
 
-    for threshold in [1.0_f64, 2.0_f64, 1.5_f64, 2.25_f64] {
+    // Include a threshold with nonzero low mantissa limb (0x3ff8_ffff_ffff_ffff),
+    // a small threshold hitting right-shift >= 64 (1/4096), and space = 1_000_000
+    // (base > 2^32) so every partial product and folded carry in the 128-bit rent
+    // multiply is nonzero and observable in the output.
+    for threshold in [
+        1.0_f64,
+        2.0_f64,
+        1.5_f64,
+        2.25_f64,
+        f64::from_bits(0x3ff8_ffff_ffff_ffff),
+        1.0_f64 / 4096.0,
+    ] {
         #[allow(deprecated)]
         {
             mollusk.sysvars.rent.exemption_threshold = threshold.to_le_bytes();
         }
-        for space in [0u64, 41, 165, 10_000] {
+        for space in [0u64, 41, 165, 10_000, 1_000_000] {
             let mut data = vec![6u8];
             data.extend_from_slice(&space.to_le_bytes());
             let res = mollusk.process_instruction(
@@ -884,6 +1065,120 @@ fn stdlib_sysvars_and_rent_min_balance() {
             assert_eq!(read_u64_le(&res.return_data, 40), 99_999);
         }
     }
+
+    // Overflowing rent threshold (2^64) must fail with ArithmeticOverflow.
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.powi(64).to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
+
+    // Zero lamports_per_byte with a huge finite threshold (2^116) must return 0, not overflow.
+    mollusk.sysvars.rent.lamports_per_byte = 0;
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.powi(116).to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(res.program_result, ProgramResult::Success);
+    assert_eq!(read_u64_le(&res.return_data, 16), 0);
+
+    // Zero lamports_per_byte with an invalid threshold (NaN) must still fail.
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = f64::NAN.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
+
+    // base = (128 + 0) * 2^56 = 2^63: succeeds with 2^63 at threshold 1.0 and
+    // hits the 2.0 fast-path overflow guard at threshold 2.0.
+    mollusk.sysvars.rent.lamports_per_byte = 1u64 << 56;
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 1.0_f64.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(res.program_result, ProgramResult::Success);
+    assert_eq!(read_u64_le(&res.return_data, 16), 1u64 << 63);
+
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
+
+    // space + 128 overflow must fail cleanly.
+    let mut data = vec![6u8];
+    data.extend_from_slice(&u64::MAX.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
 }
 
 #[test]

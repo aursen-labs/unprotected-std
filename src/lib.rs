@@ -14,6 +14,8 @@
 //! substituted into `.if`
 //! conditions, because the upstream `.if` evaluator takes number literals only.
 
+#[cfg(kani)]
+mod kani_proofs;
 mod lower;
 mod safety;
 
@@ -1165,6 +1167,18 @@ mod tests {
         assert!(out.contains(".macro STD_CHECKED_ADD "), "{out}");
         assert!(out.contains(".macro STD_FAIL "), "{out}");
         assert!(!out.contains(".macro STD_MUL_DIV "), "{out}");
+        assert!(!out.contains(".macro STD_DIV128_64_WIDE_R0R1"), "{out}");
+
+        let out = expand(
+            ".use std.math : STD_MUL_DIV\n",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_MUL_DIV "), "{out}");
+        assert!(out.contains(".macro STD_WIDENING_MUL_R1R2 "), "{out}");
+        assert!(out.contains(".macro STD_DIV128_64_WIDE_R0R1"), "{out}");
+        assert!(!out.contains(".macro STD_MUL_DIV_CEIL "), "{out}");
 
         let out = expand(
             ".use std.spl : STD_SPL_TRANSFER\n",
@@ -1976,6 +1990,8 @@ done:
             ("STD_SPL_TRANSFER r3, r7, r8, r9, r5, 0, 0", "r3"),
             // \tbl clobbered before final load in STD_ACCTS_LOAD
             ("STD_ACCTS_LOAD r3, r3, r6", "r3"),
+            // writing to read-only frame pointer r10
+            ("STD_WIDENING_MUL r10, r7, r6, r7", "r10"),
         ];
 
         for (call_line, expected_reg) in cases_err {
@@ -2006,6 +2022,23 @@ done:
             expand(&src, &crate::modules(vec![]), &BTreeMap::new())
                 .unwrap_or_else(|e| panic!("expected safe call `{call_line}` to pass, got: {e}"));
         }
+
+        // Hardcoded and nested macro writes to read-only frame pointer r10 are rejected,
+        // while macros that only read r10 (stack loads/stores/pointer math) pass.
+        for bad_macro in [
+            ".macro BAD_R10\n  mov64 r10, r6\n.endm\n",
+            ".macro BAD_R10\n  STD_CHECKED_ADD r10, r6, STD_ERR_ARITHMETIC_OVERFLOW\n.endm\n",
+        ] {
+            let src = format!(
+                ".use std.lib\n{bad_macro}.globl entrypoint\nentrypoint:\n  BAD_R10\n  exit\n"
+            );
+            let err = expand(&src, &crate::modules(vec![]), &BTreeMap::new())
+                .expect_err("expected r10 write inside macro body to fail");
+            assert!(err.contains("r10"), "expected r10 in error, got: {err}");
+        }
+        let ok_r10_read = ".use std.lib\n.macro GOOD_R10 dst\n  mov64 \\dst, r10\n  stxdw [r10 - 1128], \\dst\n.endm\n.globl entrypoint\nentrypoint:\n  GOOD_R10 r6\n  exit\n";
+        expand(ok_r10_read, &crate::modules(vec![]), &BTreeMap::new())
+            .expect("reading r10 inside a macro body must be allowed");
     }
 
     #[test]
@@ -2496,6 +2529,121 @@ skip_\\@:
             expand(&src, &crate::modules(vec![]), &BTreeMap::new())
                 .unwrap_or_else(|e| panic!("expected safe call `{call_line}` to pass, got: {e}"));
         }
+    }
+
+    /// Exhaustive small-radix (radix B = 2^3 = 8) Rust-model verification of the
+    /// R1 Knuth Algorithm D division loop (no `q >= B` guard + `r1 = 1` ceil
+    /// shortcut) and carry-folded widening multiply over ALL 6-bit operands
+    /// (127,232 wide triples) — runs on every `cargo test` alongside the full
+    /// 64-bit Kani proofs in `src/kani_proofs.rs`.
+    #[test]
+    fn exhaustive_small_radix_knuth_div_and_widening_mul() {
+        const HALF: u32 = 3;
+        const BITS: u32 = HALF * 2; // 6-bit word
+        const B: u16 = 1 << HALF; // radix 8
+        const MASK: u16 = B - 1;
+        const WORD_MAX: u16 = (1 << BITS) - 1; // 63
+
+        // 1. Exhaustive carry-folded widening multiply over ALL (a, b) in 0..64 x 0..64
+        for a in 0..=WORD_MAX {
+            for b in 0..=WORD_MAX {
+                let mut r4 = a & MASK;
+                let mut r5 = b & MASK;
+                let r2 = (r4 * r5) >> HALF;
+                let mut r1 = a >> HALF;
+                r5 = r5 * r1 + r2;
+                let mut r0 = b >> HALF;
+                r4 *= r0;
+                r1 *= r0;
+                r0 = r5 & MASK;
+                r4 += r0;
+                r1 += r5 >> HALF;
+                r1 += r4 >> HALF;
+                assert!(r4 <= WORD_MAX && r5 <= WORD_MAX && r1 <= WORD_MAX);
+                let lo = a.wrapping_mul(b) & WORD_MAX;
+                let got = (r1 << BITS) | lo;
+                assert_eq!(got, a * b, "widening_mul({a}, {b})");
+            }
+        }
+
+        // 2. Exhaustive wide 12-by-6 Knuth division over ALL (hi, lo, d) with d >= B, hi < d
+        let mut saw_q_ge_b = 0usize;
+        let mut saw_q_eq_b_plus_1 = 0usize;
+        let mut saw_rhat_ovf_d1 = 0usize;
+        let mut saw_rhat_ovf_d2 = 0usize;
+        for d in B..=WORD_MAX {
+            for hi in 0..d {
+                for lo in 0..=WORD_MAX {
+                    let s = d.leading_zeros() - (16 - BITS);
+                    let v = (d << s) & WORD_MAX;
+                    let un32 = if s == 0 {
+                        hi
+                    } else {
+                        ((hi << s) | (lo >> (BITS - s))) & WORD_MAX
+                    };
+                    let un10 = (lo << s) & WORD_MAX;
+                    let vn1 = v >> HALF;
+                    let vn0 = v & MASK;
+
+                    // Digit 1 (no q >= B guard)
+                    let mut q1 = un32 / vn1;
+                    let mut rhat = un32 % vn1;
+                    if q1 >= B {
+                        saw_q_ge_b += 1;
+                    }
+                    if q1 == B + 1 {
+                        saw_q_eq_b_plus_1 += 1;
+                    }
+                    let un1 = un10 >> HALF;
+                    let (mut r1, mut r0);
+                    loop {
+                        r1 = (rhat << HALF) | un1;
+                        r0 = vn0 * q1;
+                        assert!(r0 <= WORD_MAX, "q1 * vn0 overflowed");
+                        if r0 <= r1 {
+                            break;
+                        }
+                        q1 -= 1;
+                        rhat += vn1;
+                        if rhat >= B {
+                            saw_rhat_ovf_d1 += 1;
+                            r1 = ((rhat << HALF) | un1) & WORD_MAX;
+                            r0 = vn0 * q1;
+                            break;
+                        }
+                    }
+                    let un21 = r1.wrapping_sub(r0) & WORD_MAX;
+
+                    // Digit 2 (no q >= B guard + r1 = 1 shortcut)
+                    let mut q0 = un21 / vn1;
+                    let mut rhat = un21 % vn1;
+                    let un0 = un10 & MASK;
+                    let rem_flag;
+                    loop {
+                        r1 = (rhat << HALF) | un0;
+                        r0 = vn0 * q0;
+                        assert!(r0 <= WORD_MAX, "q0 * vn0 overflowed");
+                        if r0 <= r1 {
+                            rem_flag = r1 - r0;
+                            break;
+                        }
+                        q0 -= 1;
+                        rhat += vn1;
+                        if rhat >= B {
+                            saw_rhat_ovf_d2 += 1;
+                            rem_flag = 1;
+                            break;
+                        }
+                    }
+                    let q = (q1 << HALF) | q0;
+                    let n = (hi << BITS) | lo;
+                    assert_eq!(q, n / d, "div({hi}, {lo}, {d})");
+                    assert_eq!(rem_flag == 0, n.is_multiple_of(d), "rem({hi}, {lo}, {d})");
+                }
+            }
+        }
+        assert!(saw_q_ge_b > 0 && saw_q_eq_b_plus_1 > 0);
+        assert!(saw_rhat_ovf_d1 > 0 && saw_rhat_ovf_d2 > 0);
     }
 
     #[test]
