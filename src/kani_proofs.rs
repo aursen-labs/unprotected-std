@@ -9,10 +9,11 @@
 //!
 //! **Scope note:** These harnesses verify hand-transcribed Rust models of the
 //! assembly algorithms over the full 64-bit / 128-bit state space (no bounded
-//! input ranges). The actual expanded `.s` instructions — along with
-//! `STD_CHECKED_MUL`, `STD_CHECKED_DIV`, `STD_CHECKED_REM`, and the rent
-//! base-overflow check — are executed and cross-checked against Rust references
-//! under real sBPF VMs in `tests/mollusk.rs` (`cargo test --workspace`).
+//! input ranges). Representative paths of the actual expanded `.s`
+//! instructions — including `STD_CHECKED_MUL`, `STD_CHECKED_DIV`,
+//! `STD_CHECKED_REM`, and the rent base/threshold overflow guards — are
+//! executed and cross-checked against Rust references under real sBPF VMs in
+//! `tests/mollusk.rs` (`cargo test --workspace`).
 //!
 //! Harnesses:
 //! 1. `proof_checked_add_sub_min_max_64bit` — `STD_CHECKED_ADD`, `STD_CHECKED_SUB`,
@@ -85,7 +86,8 @@ fn proof_ceil_div_64bit() {
     // STD_CEIL_DIV returns q + 1 (never overflows u64 since q <= a - 1 <= u64::MAX - 1).
     let ceil = q.checked_add(1).expect("STD_CEIL_DIV never overflows u64");
     assert!(ceil >= 1);
-    // Uniqueness of ceil(a / b): (ceil - 1) * b < a <= ceil * b.
+    assert_eq!(ceil - 1, q);
+    // Uniqueness of ceil(a / b): (ceil - 1) * b < a <= ceil * b (with qb == (ceil - 1) * b).
     assert!((qb as u128) < (a as u128));
     assert!((a as u128) <= (qb as u128) + (b as u128));
 }
@@ -161,6 +163,7 @@ fn proof_rent_widening_mul_and_shifts_64bit() {
     // base == 0 or subnormal exponent return 0 without entering shifts.
     let base: u64 = kani::any();
     let thresh_bits: u64 = kani::any();
+    #[derive(Debug, PartialEq, Eq)]
     enum RentDispatch {
         Done(u64),
         Fail,
@@ -187,25 +190,31 @@ fn proof_rent_widening_mul_and_shifts_64bit() {
             RentDispatch::ShiftPath { exp, mant }
         }
     };
-    match dispatch {
-        RentDispatch::Fail => {
-            assert!(
-                thresh_bits == 0x4000_0000_0000_0000 && base >= (1u64 << 63)
-                    || (thresh_bits >> 52) >= 2047
-            );
+    // Independent specification of the expected RentDispatch variant and payload:
+    let exp_bits = thresh_bits >> 52;
+    let expected = if exp_bits >= 2047 {
+        RentDispatch::Fail
+    } else if thresh_bits == 0x3ff0_0000_0000_0000 {
+        RentDispatch::Done(base)
+    } else if thresh_bits == 0x4000_0000_0000_0000 {
+        match base.checked_mul(2) {
+            Some(v) => RentDispatch::Done(v),
+            None => RentDispatch::Fail,
         }
-        RentDispatch::Done(v) => {
-            if base == 0 {
-                assert_eq!(v, 0);
-                assert!((thresh_bits >> 52) < 2047);
-            }
+    } else if base == 0 || exp_bits == 0 {
+        RentDispatch::Done(0)
+    } else {
+        RentDispatch::ShiftPath {
+            exp: exp_bits,
+            mant: (thresh_bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52),
         }
-        RentDispatch::ShiftPath { exp, mant } => {
-            // Guarantees base >= 1 and mant >= 2^52 => prod = base * mant >= 2^52 > 0!
-            assert!(base >= 1);
-            assert!(exp >= 1 && exp < 2047);
-            assert!(mant >= (1u64 << 52) && mant < (1u64 << 53));
-        }
+    };
+    assert_eq!(dispatch, expected);
+    if let RentDispatch::ShiftPath { exp, mant } = dispatch {
+        // Guarantees base >= 1 and mant >= 2^52 => prod = base * mant >= 2^52 > 0!
+        assert!(base >= 1);
+        assert!(exp >= 1 && exp < 2047);
+        assert!(mant >= (1u64 << 52) && mant < (1u64 << 53));
     }
 
     // Prove the 128-bit shift decoder for all reachable ShiftPath states (prod >= 2^52):

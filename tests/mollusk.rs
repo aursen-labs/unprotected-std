@@ -1124,6 +1124,61 @@ fn stdlib_sysvars_and_rent_min_balance() {
         res.program_result,
         ProgramResult::Failure(ProgramError::ArithmeticOverflow)
     );
+
+    // base = (128 + 0) * 2^56 = 2^63: succeeds with 2^63 at threshold 1.0 and
+    // hits the 2.0 fast-path overflow guard at threshold 2.0.
+    mollusk.sysvars.rent.lamports_per_byte = 1u64 << 56;
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 1.0_f64.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(res.program_result, ProgramResult::Success);
+    assert_eq!(read_u64_le(&res.return_data, 16), 1u64 << 63);
+
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
+
+    // space + 128 overflow must fail cleanly.
+    let mut data = vec![6u8];
+    data.extend_from_slice(&u64::MAX.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
 }
 
 #[test]
