@@ -1165,6 +1165,19 @@ mod tests {
         assert!(out.contains(".macro STD_CHECKED_ADD "), "{out}");
         assert!(out.contains(".macro STD_FAIL "), "{out}");
         assert!(!out.contains(".macro STD_MUL_DIV "), "{out}");
+        assert!(!out.contains(".macro STD_DIV128_64_WIDE_R0R1"), "{out}");
+
+        let out = expand(
+            ".use std.math : STD_MUL_DIV
+",
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(out.contains(".macro STD_MUL_DIV "), "{out}");
+        assert!(out.contains(".macro STD_WIDENING_MUL_R1R2 "), "{out}");
+        assert!(out.contains(".macro STD_DIV128_64_WIDE_R0R1"), "{out}");
+        assert!(!out.contains(".macro STD_MUL_DIV_CEIL "), "{out}");
 
         let out = expand(
             ".use std.spl : STD_SPL_TRANSFER\n",

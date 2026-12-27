@@ -809,11 +809,158 @@ fn stdlib_math_checked_and_mul_div() {
     assert_eq!(ok_u64(10, 100, 200, 50), 400);
     assert_eq!(ok_u64(10, 100, 201, 50), 402);
     assert_eq!(ok_u64(10, 100, 201, 51), 395);
+    // Exact division in MUL_DIV_CEIL on wide path (must NOT round up or overflow)
+    assert_eq!(ok_u64(10, 0, 123, 7), 0);
+    assert_eq!(ok_u64(10, u64::MAX, 0, 1u64 << 40), 0);
+    assert_eq!(ok_u64(10, u64::MAX, 1, 1), u64::MAX);
+    assert_eq!(ok_u64(10, u64::MAX, 1, 2), 1u64 << 63);
+    assert_eq!(
+        ok_u64(10, u64::MAX, 0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        u64::MAX
+    );
+    assert_eq!(
+        ok_u64(10, u64::MAX, 1_000_000_000_000, 1_000_000_000_000),
+        u64::MAX
+    );
+    assert_eq!(ok_u64(10, 1u64 << 47, 1u64 << 48, 1u64 << 32), 1u64 << 63);
+
+    // Knuth Algorithm D / divlu_norm corner cases:
+    // - q1 starts at 2^32 + 1 (2 decrements, rhat >= 2^32)
+    // - s = 0..=31 across every leading-zero count in top 32 bits
+    // - floor == u64::MAX with rem > 0 (succeeds for floor, overflows for ceil)
+    let corner_cases = [
+        (u64::MAX, 0x8000_0000_ffff_ffff, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0000_ffff_fffe, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0000_ffff_fffd, 0x8000_0000_ffff_ffff),
+        (u64::MAX, 0x8000_0001_0000_0000, 0x8000_0001_0000_0001),
+        (u64::MAX, 0x8000_0000_8000_0000, 0x8000_0000_ffff_ffff),
+        (
+            0xffff_ffff_ffff_fffe,
+            0x4000_0000_ffff_fffe,
+            0x4000_0000_ffff_ffff,
+        ),
+        (
+            0xffff_ffff_ffff_fffe,
+            0x0000_0001_ffff_fffe,
+            0x0000_0001_ffff_ffff,
+        ),
+        (u64::MAX, 1u64 << 32, (1u64 << 32) + 1),
+        (u64::MAX, (1u64 << 32) - 1, 1u64 << 32),
+        (0x0000_ffff_ffff_0000, 0x0000_ffff_ffff_0000, 0x1_0000_0000),
+    ];
+    for (a, b, d) in corner_cases {
+        let want = ((a as u128 * b as u128) / d as u128) as u64;
+        assert_eq!(
+            ok_u64(9, a, b, d),
+            want,
+            "corner mul_div({a:#x}, {b:#x}, {d:#x})"
+        );
+        let want_ceil = ((a as u128 * b as u128).div_ceil(d as u128)) as u64;
+        assert_eq!(
+            ok_u64(10, a, b, d),
+            want_ceil,
+            "corner mul_div_ceil({a:#x}, {b:#x}, {d:#x})"
+        );
+    }
+
+    // Sweep every leading-zero shift s in 0..=31 for denom >= 2^32
+    for s in 0u32..32 {
+        let d = (1u64 << (63 - s)) | 0x0000_0000_dead_beefu64.wrapping_shr(s.min(16)) | 1;
+        let a = u64::MAX - (s as u64) * 17;
+        let b = d.saturating_sub(1);
+        let prod = a as u128 * b as u128;
+        assert_eq!(ok_u64(9, a, b, d), (prod / d as u128) as u64, "shift s={s}");
+        assert_eq!(
+            ok_u64(10, a, b, d),
+            prod.div_ceil(d as u128) as u64,
+            "shift ceil s={s}"
+        );
+    }
+
+    // Deterministic xorshift64* stress sweep across wide 128/64 cases
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    for i in 0..120 {
+        let shift = (i % 32) as u32;
+        let d = ((next_u64() | (1u64 << 63)) >> shift).max(1u64 << 32);
+        let a = next_u64() | (1u64 << 32);
+        let b = next_u64() % d;
+        let prod = a as u128 * b as u128;
+        let want = (prod / d as u128) as u64;
+        assert_eq!(
+            ok_u64(9, a, b, d),
+            want,
+            "rng#{i} mul_div({a:#x}, {b:#x}, {d:#x})"
+        );
+        let want_ceil = prod.div_ceil(d as u128);
+        if want_ceil <= u64::MAX as u128 {
+            assert_eq!(
+                ok_u64(10, a, b, d),
+                want_ceil as u64,
+                "rng#{i} mul_div_ceil({a:#x}, {b:#x}, {d:#x})"
+            );
+        }
+    }
+
+    // floor == u64::MAX with rem > 0: floor succeeds, ceil overflows!
+    assert_eq!(
+        ok_u64(9, (1u64 << 63) + 1, u64::MAX - 1, 1u64 << 63),
+        u64::MAX
+    );
+    fail(10, (1u64 << 63) + 1, u64::MAX - 1, 1u64 << 63);
+
     // Overflow & div-by-zero
     fail(9, u64::MAX, u64::MAX, 1);
     fail(9, 10, 20, 0);
     fail(10, u64::MAX, u64::MAX, u64::MAX - 1);
     fail(10, 10, 20, 0);
+    fail(10, 1u64 << 48, 1u64 << 48, 1u64 << 32);
+
+    // Verify Knuth Algorithm D keeps wide 128/64 MUL_DIV well below the old
+    // ~950-1015 CU restoring binary division loop (including ~137 CU fixture overhead).
+    for (op, a, b, d, max_cu) in [
+        (
+            9u8,
+            0xffff_ffff_ffff_fffe,
+            0x8000_0000_0000_0001,
+            0x8000_0000_0000_0003,
+            260u64,
+        ),
+        (
+            9u8,
+            u64::MAX - 7,
+            1_000_000_000_000,
+            1_000_000_000_001,
+            280u64,
+        ),
+        (
+            9u8,
+            u64::MAX,
+            0x8000_0000_ffff_fffe,
+            0x8000_0000_ffff_ffff,
+            280u64,
+        ),
+        (
+            10u8,
+            u64::MAX - 7,
+            1_000_000_000_000,
+            1_000_000_000_001,
+            290u64,
+        ),
+    ] {
+        let res = run(op, a, b, d);
+        assert_eq!(res.program_result, ProgramResult::Success);
+        assert!(
+            res.compute_units_consumed <= max_cu,
+            "op {op} ({a:#x}, {b:#x}, {d:#x}) consumed {} CU, expected <= {max_cu}",
+            res.compute_units_consumed
+        );
+    }
 
     // 11: STD_CHECKED_ADD r6, r6 (same-register aliasing)
     assert_eq!(ok_u64(11, 0, 0, 0), 0);

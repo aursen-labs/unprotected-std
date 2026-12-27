@@ -121,7 +121,7 @@ std_sysvar_lrs_ok_\@:
 # \space may be a register outside r0-r5 or an immediate < 2^31. \rent_slot is
 # the stack slot filled by STD_SYSVAR_RENT. Clobbers r0-r5.
 .macro STD_RENT_MIN_BALANCE dst, space, rent_slot, err
-  STD_STACK_ALLOC STD_RENT_SCRATCH, 24
+  STD_STACK_ALLOC STD_RENT_SCRATCH, 16
   mov64 r1, \space
   add64 r1, RENT_STORAGE_OVERHEAD
   jge r1, RENT_STORAGE_OVERHEAD, std_rent_mb_s1_\@
@@ -166,51 +166,43 @@ std_rent_mb_fok_\@:
   mov64 r0, 0
   ja std_rent_mb_done_\@
 std_rent_mb_norm_\@:
-  stxdw [r10 - STD_RENT_SCRATCH + 16], r3
+  stxdw [r10 - STD_RENT_SCRATCH + 8], r3
   lddw r4, 0x000fffffffffffff
   and64 r2, r4
   lddw r4, 0x0010000000000000
   or64 r2, r4
-  stxdw [r10 - STD_RENT_SCRATCH + 8], r2
 
-  # 128-bit product (r4:r5) = base * mant via four 32-bit partial products
+  # 128-bit product (r4:r5) = base * mant via four 32-bit partial products + mul64
   ldxdw r0, [r10 - STD_RENT_SCRATCH + 0]
-  mov32 r0, r0
+  mov32 r4, r0
   mov32 r1, r2
-  mov64 r5, r0
+  mov64 r5, r4
   mul64 r5, r1
   mov64 r3, r2
   rsh64 r3, 32
-  mov64 r4, r0
   mul64 r4, r3
-  ldxdw r0, [r10 - STD_RENT_SCRATCH + 0]
   rsh64 r0, 32
-  mov64 r2, r0
-  mul64 r2, r1
-  mov64 r1, r0
-  mul64 r1, r3
+  mul64 r1, r0
+  mul64 r0, r3
 
-  mov64 r0, r5
-  rsh64 r0, 32
+  rsh64 r5, 32
   mov32 r3, r4
-  add64 r0, r3
-  mov32 r3, r2
-  add64 r0, r3
-
-  mov32 r5, r5
-  mov64 r3, r0
-  lsh64 r3, 32
-  or64 r5, r3
+  add64 r5, r3
+  mov32 r3, r1
+  add64 r5, r3
 
   rsh64 r4, 32
-  add64 r1, r4
-  rsh64 r2, 32
-  add64 r1, r2
-  rsh64 r0, 32
-  add64 r1, r0
-  mov64 r4, r1
+  add64 r0, r4
+  rsh64 r1, 32
+  add64 r0, r1
+  rsh64 r5, 32
+  add64 r0, r5
+  mov64 r4, r0
 
-  ldxdw r3, [r10 - STD_RENT_SCRATCH + 16]
+  ldxdw r5, [r10 - STD_RENT_SCRATCH + 0]
+  mul64 r5, r2
+
+  ldxdw r3, [r10 - STD_RENT_SCRATCH + 8]
   jge r3, 1075, std_rent_mb_lsh_\@
   mov64 r1, 1075
   sub64 r1, r3
