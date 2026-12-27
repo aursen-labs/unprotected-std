@@ -45,9 +45,22 @@ enum RegType {
     Struct(String),
 }
 
+impl RegType {
+    fn display(&self) -> String {
+        match self {
+            RegType::Raw => "Raw".to_string(),
+            RegType::Account(None) => "Account".to_string(),
+            RegType::Account(Some(s)) => format!("Account<{s}>"),
+            RegType::Accounts(s) => s.clone(),
+            RegType::Struct(s) => s.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FrameSlot {
     sym: String,
+    declared_type: RegType,
     reg_type: RegType,
 }
 
@@ -331,10 +344,13 @@ impl<'a> Lowerer<'a> {
         }
 
         // Declarative block openings
-        if let Some(rest) = strip_keyword(trimmed, ".struct") {
+        if let Some(rest) = match_directive(trimmed, ".struct") {
             let name = rest.trim();
             if !is_ident(name) {
                 return Err(format!("{at}: invalid `.struct` name `{name}`"));
+            }
+            if self.structs.contains_key(name) {
+                return Err(format!("{at}: duplicate `.struct` definition `{name}`"));
             }
             self.block = BlockState::InStruct {
                 name: name.to_string(),
@@ -345,10 +361,13 @@ impl<'a> Lowerer<'a> {
             return Ok(format!("{indent}# .struct {name}"));
         }
 
-        if let Some(rest) = strip_keyword(trimmed, ".accounts") {
+        if let Some(rest) = match_directive(trimmed, ".accounts") {
             let name = rest.trim();
             if !is_ident(name) {
                 return Err(format!("{at}: invalid `.accounts` name `{name}`"));
+            }
+            if self.accounts.contains_key(name) {
+                return Err(format!("{at}: duplicate `.accounts` definition `{name}`"));
             }
             self.block = BlockState::InAccounts {
                 name: name.to_string(),
@@ -359,7 +378,10 @@ impl<'a> Lowerer<'a> {
             return Ok(format!("{indent}# .accounts {name}"));
         }
 
-        if trimmed == ".frame" || strip_keyword(trimmed, ".frame").is_some() {
+        if let Some(rest) = match_directive(trimmed, ".frame") {
+            if !rest.is_empty() {
+                return Err(format!("{at}: unexpected arguments `{rest}` on `.frame`"));
+            }
             if !self.proc_state.in_proc {
                 return Err(format!("{at}: `.frame` is only allowed inside a `.proc`"));
             }
@@ -376,7 +398,7 @@ impl<'a> Lowerer<'a> {
         }
 
         // `.proc <label> [, <AccountsType>]`
-        if let Some(rest) = strip_keyword(trimmed, ".proc") {
+        if let Some(rest) = match_directive(trimmed, ".proc") {
             let parts: Vec<&str> = rest
                 .split(',')
                 .map(str::trim)
@@ -407,13 +429,16 @@ impl<'a> Lowerer<'a> {
             return Ok(format!("{indent}{label}:{comment}"));
         }
 
-        if trimmed == ".endproc" {
+        if let Some(rest) = match_directive(trimmed, ".endproc") {
+            if !rest.is_empty() {
+                return Err(format!("{at}: unexpected arguments `{rest}` on `.endproc`"));
+            }
             self.proc_state.clear_proc();
             return Ok(format!("{indent}# .endproc"));
         }
 
         // `.let name = rN [: Type]`
-        if let Some(rest) = strip_keyword(trimmed, ".let") {
+        if let Some(rest) = match_directive(trimmed, ".let") {
             let (name, reg, explicit_ty) = self.parse_let_spec(rest, &at, ".let")?;
             let ty = explicit_ty.unwrap_or(RegType::Raw);
             let reason = format!("rebound to `{name}` by `.let`");
@@ -422,7 +447,7 @@ impl<'a> Lowerer<'a> {
         }
 
         // `.rebind name = rN [: Type]` (preserves previous type if `: Type` omitted)
-        if let Some(rest) = strip_keyword(trimmed, ".rebind") {
+        if let Some(rest) = match_directive(trimmed, ".rebind") {
             let (name, reg, explicit_ty) = self.parse_let_spec(rest, &at, ".rebind")?;
             let ty = explicit_ty
                 .or_else(|| {
@@ -439,7 +464,7 @@ impl<'a> Lowerer<'a> {
         }
 
         // `.live name1 [, name2, ...]` — control-flow join escape hatch
-        if let Some(rest) = strip_keyword(trimmed, ".live") {
+        if let Some(rest) = match_directive(trimmed, ".live") {
             let names: Vec<&str> = rest
                 .split(',')
                 .map(str::trim)
@@ -458,15 +483,38 @@ impl<'a> Lowerer<'a> {
         }
 
         // `.unbind name1 [, name2, ...]`
-        if let Some(rest) = strip_keyword(trimmed, ".unbind") {
-            for name in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                self.proc_state
-                    .kill_name(name, line_no, "unbound by `.unbind`");
+        if let Some(rest) = match_directive(trimmed, ".unbind") {
+            let names: Vec<&str> = rest
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if names.is_empty() {
+                return Err(format!("{at}: `.unbind` requires at least one alias name"));
+            }
+            for name in names {
+                if !is_ident(name) || parse_reg(name).is_some() {
+                    return Err(format!("{at}: invalid alias name `{name}` in `.unbind`"));
+                }
+                if !self
+                    .proc_state
+                    .kill_name(name, line_no, "unbound by `.unbind`")
+                    && !self.proc_state.dead.contains_key(name)
+                {
+                    return Err(format!(
+                        "{at}: `.unbind {name}`: `{name}` was never bound in this scope"
+                    ));
+                }
             }
             return Ok(format!("{indent}# {trimmed}"));
         }
 
-        if trimmed == ".end" {
+        if let Some(rest) = match_directive(trimmed, ".end") {
+            if !rest.is_empty() {
+                return Err(format!(
+                    "{at}: unexpected `.end {rest}` with no open `.struct`, `.accounts`, or `.frame`"
+                ));
+            }
             return Err(format!(
                 "{at}: unexpected `.end` with no open `.struct`, `.accounts`, or `.frame`"
             ));
@@ -662,6 +710,7 @@ impl<'a> Lowerer<'a> {
                     slot_name.to_string(),
                     FrameSlot {
                         sym: sym.clone(),
+                        declared_type: reg_type.clone(),
                         reg_type,
                     },
                 );
@@ -727,7 +776,8 @@ impl<'a> Lowerer<'a> {
         let mut lowered_args: Vec<String> = Vec::with_capacity(raw_ops.len());
         let mut arg_kinds: Vec<ArgKind> = Vec::with_capacity(raw_ops.len());
         let mut pending_rebinds: Vec<PendingRebind> = Vec::new();
-        let mut inferred_rhs_type: Option<RegType> = None;
+        let mut inferred_mem_rhs_type: Option<RegType> = None;
+        let mut inferred_reg_rhs_type: Option<RegType> = None;
         let mut stored_frame_slot: Option<String> = None;
 
         for (op_idx, raw_op) in raw_ops.iter().enumerate() {
@@ -767,8 +817,8 @@ impl<'a> Lowerer<'a> {
                 if op_idx == 0 && frame_slot_name.is_some() {
                     stored_frame_slot = frame_slot_name;
                 }
-                if op_idx == 1 && inferred_rhs_type.is_none() {
-                    inferred_rhs_type = mem_ty;
+                if op_idx == 1 && inferred_mem_rhs_type.is_none() {
+                    inferred_mem_rhs_type = mem_ty;
                 }
                 lowered_args.push(lowered_mem);
                 arg_kinds.push(ArgKind::Other);
@@ -805,8 +855,8 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 if let Some(binding) = self.proc_state.live_by_name.get(op) {
-                    if op_idx == 1 && inferred_rhs_type.is_none() {
-                        inferred_rhs_type = Some(binding.ty.clone());
+                    if op_idx == 1 && inferred_reg_rhs_type.is_none() {
+                        inferred_reg_rhs_type = Some(binding.ty.clone());
                     }
                     lowered_args.push(format!("r{}", binding.reg));
                     arg_kinds.push(ArgKind::LiveAlias {
@@ -840,7 +890,11 @@ impl<'a> Lowerer<'a> {
                 display_mnemonic,
             )?;
 
-            // Validate inline rebindings only appear on written non-scratch output params
+            // Validate inline rebindings:
+            // - only on written non-scratch output params
+            // - no duplicate alias names or duplicate target registers in one call
+            let mut seen_rebind_names: BTreeSet<&str> = BTreeSet::new();
+            let mut seen_rebind_regs: BTreeMap<u8, &str> = BTreeMap::new();
             for rb in &pending_rebinds {
                 if !effect.written_output_params.contains_key(&rb.arg_idx) {
                     return Err(format!(
@@ -848,9 +902,21 @@ impl<'a> Lowerer<'a> {
                         rb.name, rb.reg
                     ));
                 }
+                if !seen_rebind_names.insert(rb.name.as_str()) {
+                    return Err(format!(
+                        "{at}: duplicate inline register binding name `{}` in `{display_mnemonic}`",
+                        rb.name
+                    ));
+                }
+                if let Some(prev_name) = seen_rebind_regs.insert(rb.reg, rb.name.as_str()) {
+                    return Err(format!(
+                        "{at}: cannot bind both `{prev_name}` and `{}` to r{} in `{display_mnemonic}`",
+                        rb.name, rb.reg
+                    ));
+                }
             }
 
-            // Check special type propagation for `STD_ACCTS_LOAD` and `STD_ACCT_AT`
+            // Check special type propagation and layout bounds for `STD_ACCTS_LOAD` and `STD_ACCT_AT`
             let mut macro_inferred_types: BTreeMap<usize, RegType> = BTreeMap::new();
             if lowered_mnemonic == "STD_ACCTS_LOAD"
                 && let Some(ArgKind::LiveAlias { name: tbl_name, .. }) = arg_kinds.first()
@@ -860,12 +926,18 @@ impl<'a> Lowerer<'a> {
                 }) = self.proc_state.live_by_name.get(tbl_name)
                 && let Some(layout) = self.accounts.get(layout_name)
             {
-                for rb in &pending_rebinds {
-                    if rb.arg_idx >= 1
-                        && let Some(slot) = layout.slots.get(rb.arg_idx - 1)
-                    {
+                let loaded_count = lowered_args.len().saturating_sub(1);
+                if loaded_count > layout.slots.len() {
+                    return Err(format!(
+                        "{at}: `{display_mnemonic}` loads {loaded_count} accounts, but `{layout_name}` only defines {}",
+                        layout.slots.len()
+                    ));
+                }
+                for (slot_idx, slot) in layout.slots.iter().enumerate() {
+                    let arg_idx = slot_idx + 1;
+                    if arg_idx < lowered_args.len() {
                         macro_inferred_types
-                            .insert(rb.arg_idx, RegType::Account(slot.data_struct.clone()));
+                            .insert(arg_idx, RegType::Account(slot.data_struct.clone()));
                     }
                 }
             } else if lowered_mnemonic == "STD_ACCT_AT"
@@ -877,8 +949,13 @@ impl<'a> Lowerer<'a> {
                 && let Some(layout) = self.accounts.get(layout_name)
                 && let Some(idx_str) = lowered_args.get(2)
                 && let Ok(slot_idx) = idx_str.parse::<usize>()
-                && let Some(slot) = layout.slots.get(slot_idx)
             {
+                let Some(slot) = layout.slots.get(slot_idx) else {
+                    return Err(format!(
+                        "{at}: account index {slot_idx} out of bounds for `{layout_name}` (len {})",
+                        layout.slots.len()
+                    ));
+                };
                 macro_inferred_types.insert(0, RegType::Account(slot.data_struct.clone()));
             }
 
@@ -896,11 +973,33 @@ impl<'a> Lowerer<'a> {
 
             // Handle written non-scratch output params:
             // - raw `rN` -> kills any alias on `rN`
-            // - live alias -> keeps that alias live!
+            // - live alias -> keeps `Raw` aliases live (e.g. `math.checked_add amt, 1, err`);
+            //   for typed pointer aliases (`Account`/`Accounts`/`Struct`), only keeps live
+            //   if the macro produces the exact same type, otherwise kills the invalidated alias
+            //   (e.g. `acct.snapshot_all accts, ...`, `pda.bump owner`, `acct.load accts, r6, accts`).
             // - inline rebind -> applied below
             for (&p_idx, &r) in &effect.written_output_params {
-                if let Some(ArgKind::RawReg(_)) = arg_kinds.get(p_idx) {
-                    self.proc_state.kill_reg(r, line_no, &clobber_reason);
+                match arg_kinds.get(p_idx) {
+                    Some(ArgKind::RawReg(_)) => {
+                        self.proc_state.kill_reg(r, line_no, &clobber_reason);
+                    }
+                    Some(ArgKind::LiveAlias { name }) => {
+                        if let Some(binding) = self.proc_state.live_by_name.get(name)
+                            && binding.ty != RegType::Raw
+                        {
+                            let preserves_type = macro_inferred_types
+                                .get(&p_idx)
+                                .is_some_and(|t| *t == binding.ty);
+                            if !preserves_type {
+                                let reason = format!(
+                                    "modified by `{display_mnemonic}` (invalidating `{}` pointer)",
+                                    binding.ty.display()
+                                );
+                                self.proc_state.kill_reg(r, line_no, &reason);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -915,6 +1014,19 @@ impl<'a> Lowerer<'a> {
             }
         } else {
             // Primitive sBPF instruction
+            let is_mov64 = matches!(
+                lowered_mnemonic.to_ascii_lowercase().as_str(),
+                "mov" | "mov64"
+            );
+            let is_ldxdw = lowered_mnemonic.eq_ignore_ascii_case("ldxdw");
+            let propagated_rhs_type = if is_ldxdw {
+                inferred_mem_rhs_type
+            } else if is_mov64 {
+                inferred_reg_rhs_type.clone()
+            } else {
+                None
+            };
+
             match insn_effect {
                 InsnEffect::WriteDst | InsnEffect::ReadWriteDst => {
                     for rb in &pending_rebinds {
@@ -926,12 +1038,30 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     if let Some(rb) = pending_rebinds.into_iter().next() {
-                        let ty = rb.explicit_ty.or(inferred_rhs_type).unwrap_or(RegType::Raw);
+                        let ty = rb
+                            .explicit_ty
+                            .or(propagated_rhs_type)
+                            .unwrap_or(RegType::Raw);
                         let reason = format!("rebound to `{}` by `{display_mnemonic}`", rb.name);
                         self.proc_state.bind(rb.name, rb.reg, ty, line_no, &reason);
                     } else if let Some(ArgKind::RawReg(r)) = arg_kinds.first() {
                         let reason = format!("overwritten by `{display_mnemonic} r{r}, ...`");
                         self.proc_state.kill_reg(*r, line_no, &reason);
+                    } else if let Some(ArgKind::LiveAlias { name }) = arg_kinds.first()
+                        && let Some(binding) = self.proc_state.live_by_name.get(name)
+                        && binding.ty != RegType::Raw
+                    {
+                        let preserves_type = propagated_rhs_type
+                            .as_ref()
+                            .is_some_and(|t| *t == binding.ty);
+                        if !preserves_type {
+                            let r = binding.reg;
+                            let reason = format!(
+                                "overwritten by `{display_mnemonic}` (invalidating `{}` pointer)",
+                                binding.ty.display()
+                            );
+                            self.proc_state.kill_reg(r, line_no, &reason);
+                        }
                     }
                 }
                 InsnEffect::Call => {
@@ -957,15 +1087,14 @@ impl<'a> Lowerer<'a> {
                     }
                     // Propagate typed alias stored into an untyped `u64` `.frame` slot
                     // (e.g. `stxdw [sp.accts], accts`) so reloading `ldxdw accts=r4, [sp.accts]`
-                    // preserves its type even when the slot was declared as `u64`.
+                    // preserves its type even when the slot was declared as `u64`, and reset
+                    // back to `Raw` if that untyped slot is later overwritten with a raw value.
                     if lowered_mnemonic.eq_ignore_ascii_case("stxdw")
                         && let Some(slot_name) = stored_frame_slot
-                        && let Some(ty) = inferred_rhs_type
-                        && ty != RegType::Raw
                         && let Some(slot) = self.proc_state.frame.get_mut(&slot_name)
-                        && slot.reg_type == RegType::Raw
+                        && slot.declared_type == RegType::Raw
                     {
-                        slot.reg_type = ty;
+                        slot.reg_type = inferred_reg_rhs_type.unwrap_or(RegType::Raw);
                     }
                 }
             }
@@ -1022,8 +1151,8 @@ impl<'a> Lowerer<'a> {
         let Some((lhs, rhs)) = op.split_once('=') else {
             return Ok(None);
         };
-        // Avoid matching `==`
-        if rhs.starts_with('=') {
+        // Avoid matching `==`, `!=`, `<=`, `>=`
+        if rhs.starts_with('=') || lhs.ends_with('!') || lhs.ends_with('<') || lhs.ends_with('>') {
             return Ok(None);
         }
         let name = lhs.trim();
@@ -1870,6 +1999,18 @@ fn strip_keyword<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
     let rest = code.strip_prefix(kw)?;
     rest.starts_with(char::is_whitespace)
         .then(|| rest.trim_start())
+}
+
+/// Match a directive keyword whether followed by whitespace+args or standing bare.
+fn match_directive<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = code.strip_prefix(kw)?;
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
 }
 
 fn is_ident(s: &str) -> bool {
