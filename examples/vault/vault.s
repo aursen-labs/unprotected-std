@@ -1,7 +1,7 @@
 # The sbpf-asm-vault deposit path, on std.
 #
 # Build it as an sbpf project: put this at src/<name>/<name>.s and run
-# `charybdis build` from the project root.
+# `unprotected-std build` from the project root.
 
 .use std.lib
 

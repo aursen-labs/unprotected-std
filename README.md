@@ -1,27 +1,27 @@
 <h1 align="center">
-    <code>charybdis</code>
+    <code>unprotected-std</code>
 </h1>
 <p align="center">
-    <img src="./assets/logo.jpg" alt="Charybdis Logo" width="400">
+    <img src="./assets/logo.jpg" alt="unprotected-std logo" width="400">
 </p>
 <p align="center">
     The standard library for sBPF assembly
 </p>
 
-`charybdis` is the `sbpf` CLI — same subcommands, same flags, forwarded
+`unprotected-std` is the `sbpf` CLI — same subcommands, same flags, forwarded
 verbatim to [sBPF](https://github.com/blueshift-gg/sbpf) you have installed:
 
 ```
-charybdis init my-program
-charybdis build -a v3
-charybdis deploy
+unprotected-std init my-program
+unprotected-std build -a v3
+unprotected-std deploy
 ```
 
 `build`, `test` and `e2e` expand `.use` into a per-program
-`_charybdis_prelude.inc` inside `.charybdis/<project>/src/<name>/` and replace
-the first `.use` with `.include "_charybdis_prelude.inc"` — keeping program
+`_unprotected_std_prelude.inc` inside `.unprotected-std/<project>/src/<name>/` and replace
+the first `.use` with `.include "_unprotected_std_prelude.inc"` — keeping program
 line numbers 1-to-1 so assembler errors point at your original lines.
-`charybdis clean` removes `.charybdis/`.
+`unprotected-std clean` removes `.unprotected-std/`.
 
 ## `.use`
 
@@ -38,7 +38,7 @@ hard-errors upstream with `DuplicateMacroDef` — and recursively. The output is
 flat `.s`.
 
 Existing raw `.s` files remain fully valid. On top of raw sBPF assembly,
-`charybdis` also provides an optional 1-to-1 naming layer and static register
+`unprotected-std` also provides an optional 1-to-1 naming layer and static register
 safety pass (zero hidden runtime instructions, zero CU overhead, 1 source line
 -> 1 lowered line).
 
@@ -116,7 +116,7 @@ Any non-variadic macro call can pass arguments by parameter name (`param: value`
 spl.transfer src: vault, dst: taker_ata_a, auth: escrow, token_prog: tokprog, amount: r0, signers: signers, nsigners: cpi.sig_n
 ```
 
-`pda.seeds` builds a complete PDA seed array on one line by synthesizing a helper macro into `_charybdis_prelude.inc` (auto-chunking strings up to 32 bytes into 8-byte staging writes without `.rodata`, pointing directly at `<acct>.key` / `[sp.<slot>]` / `[acct.data.<field>]` / `[mem]:len`, and staging scalar registers `<reg>:u8|u16|u32|u64`):
+`pda.seeds` builds a complete PDA seed array on one line by synthesizing a helper macro into `_unprotected_std_prelude.inc` (auto-chunking strings up to 32 bytes into 8-byte staging writes without `.rodata`, pointing directly at `<acct>.key` / `[sp.<slot>]` / `[acct.data.<field>]` / `[mem]:len`, and staging scalar registers `<reg>:u8|u16|u32|u64`):
 
 ```asm
 pda.seeds seeds=r1, stage=r2, r0, "escrow", maker.key, [escrow.data.seed], [escrow.data.bump]
@@ -125,7 +125,7 @@ pda.check seeds, 4, pid, escrow, err.invalid_seeds
 
 ## Config
 
-`charybdis.toml` in the project root, all of it optional:
+`unprotected-std.toml` in the project root, all of it optional:
 
 ```toml
 sbpf_version = "v3"   # or 3, or v0 — spelled the way `--arch` is

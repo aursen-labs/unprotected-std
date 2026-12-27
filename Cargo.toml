@@ -5,10 +5,10 @@ members = ["crates/idl"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/blueshift-gg/charybdis"
+repository = "https://github.com/aursen-labs/charybdis"
 
 [package]
-name = "charybdis"
+name = "unprotected-std"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
