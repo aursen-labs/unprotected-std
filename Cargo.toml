@@ -17,6 +17,9 @@ description = "A .use module layer and standard library for sBPF assembly"
 
 [dependencies]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dev-dependencies]
 mollusk-svm = "=0.15.0"
 solana-account = "=4.3.2"

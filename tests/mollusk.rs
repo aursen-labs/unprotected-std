@@ -938,7 +938,7 @@ fn stdlib_math_checked_and_mul_div() {
             0xffff_ffff_ffff_fffe,
             0x8000_0000_0000_0001,
             0x8000_0000_0000_0003,
-            220,
+            210,
         ),
         (
             "mul_div p4 (s=24)",
@@ -946,7 +946,7 @@ fn stdlib_math_checked_and_mul_div() {
             u64::MAX - 7,
             1_000_000_000_000,
             1_000_000_000_001,
-            245,
+            230,
         ),
         (
             "mul_div p4 (worst)",
@@ -954,18 +954,18 @@ fn stdlib_math_checked_and_mul_div() {
             0xc7d3_2fbc_ec49_6f67,
             0x0105_dd9a_61df,
             0x0105_dd9a_61e5,
-            295,
+            280,
         ),
-        ("mul_div_ceil p1 (32-bit)", 10, 1_000, 333, 10_000, 160),
-        ("mul_div_ceil p2 (hi==0)", 10, 1u64 << 33, 1_000_000, 7, 180),
-        ("mul_div_ceil p3 (d<2^32)", 10, u64::MAX, 9_999, 10_000, 195),
+        ("mul_div_ceil p1 (32-bit)", 10, 1_000, 333, 10_000, 155),
+        ("mul_div_ceil p2 (hi==0)", 10, 1u64 << 33, 1_000_000, 7, 178),
+        ("mul_div_ceil p3 (d<2^32)", 10, u64::MAX, 9_999, 10_000, 192),
         (
             "mul_div_ceil p4 (s=0)",
             10,
             0xffff_ffff_ffff_fffe,
             0x8000_0000_0000_0001,
             0x8000_0000_0000_0003,
-            225,
+            215,
         ),
         (
             "mul_div_ceil p4 (worst)",
@@ -973,7 +973,7 @@ fn stdlib_math_checked_and_mul_div() {
             0xc7d3_2fbc_ec49_6f67,
             0x0105_dd9a_61df,
             0x0105_dd9a_61e5,
-            300,
+            285,
         ),
     ] {
         let res = run(op, a, b, d);
@@ -1014,15 +1014,16 @@ fn stdlib_sysvars_and_rent_min_balance() {
     mollusk.sysvars.clock.unix_timestamp = 1_700_000_000;
     mollusk.sysvars.last_restart_slot.last_restart_slot = 99_999;
 
-    // Include a threshold with nonzero low mantissa limb (0x3ff8_0000_ffff_ffff),
+    // Include a threshold with nonzero low mantissa limb (0x3ff8_ffff_ffff_ffff),
     // a small threshold hitting right-shift >= 64 (1/4096), and space = 1_000_000
-    // (base > 2^32) so every partial product in the 128-bit rent multiply is nonzero.
+    // (base > 2^32) so every partial product and folded carry in the 128-bit rent
+    // multiply is nonzero and observable in the output.
     for threshold in [
         1.0_f64,
         2.0_f64,
         1.5_f64,
         2.25_f64,
-        f64::from_bits(0x3ff8_0000_ffff_ffff),
+        f64::from_bits(0x3ff8_ffff_ffff_ffff),
         1.0_f64 / 4096.0,
     ] {
         #[allow(deprecated)]
@@ -1084,6 +1085,25 @@ fn stdlib_sysvars_and_rent_min_balance() {
         res.program_result,
         ProgramResult::Failure(ProgramError::ArithmeticOverflow)
     );
+
+    // Zero lamports_per_byte with a huge finite threshold (2^116) must return 0, not overflow.
+    mollusk.sysvars.rent.lamports_per_byte = 0;
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.powi(116).to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(res.program_result, ProgramResult::Success);
+    assert_eq!(read_u64_le(&res.return_data, 16), 0);
 }
 
 #[test]

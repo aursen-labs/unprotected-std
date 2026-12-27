@@ -113,11 +113,12 @@ std_sysvar_lrs_ok_\@:
 # dst <- Rent::minimum_balance(\space), matching Solana's formula:
 #   (((128 + space) * lamports_per_byte) as f64 * exemption_threshold) as u64
 #
-# Decodes the IEEE-754 f64 exemption_threshold in integer sBPF (truncating
-# the exact 128-bit integer product). Exact for SIMD-0194 (1.0), legacy (2.0),
-# and dyadic thresholds; on non-dyadic custom thresholds it may differ by at
-# most 1 lamport from f64 round-to-nearest-even. Exits \err on overflow or
-# invalid threshold.
+# Decodes the IEEE-754 f64 exemption_threshold in integer sBPF, returning
+# floor(base * threshold) from the exact 128-bit product. Matches
+# Rent::minimum_balance exactly for SIMD-0194 (1.0), legacy (2.0), and integer
+# products <= 2^53, and differs by at most 1 lamport from f64
+# round-to-nearest-even whenever base and the exact product are <= 2^53.
+# Exits \err on overflow or invalid (negative/NaN/Inf) threshold.
 #
 # \space may be a register outside r0-r5 or an immediate < 2^31. \rent_slot is
 # the stack slot filled by STD_SYSVAR_RENT. Clobbers r0-r5.
@@ -163,7 +164,9 @@ std_rent_mb_nz_\@:
   jlt r3, 2047, std_rent_mb_fok_\@
   STD_FAIL \err
 std_rent_mb_fok_\@:
+  jeq r1, 0, std_rent_mb_zero_\@
   jne r3, 0, std_rent_mb_norm_\@
+std_rent_mb_zero_\@:
   mov64 r0, 0
   ja std_rent_mb_done_\@
 std_rent_mb_norm_\@:

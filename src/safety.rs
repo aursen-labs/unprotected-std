@@ -699,9 +699,10 @@ fn param_origin(arg: &str, idx: usize, name: &str) -> Option<Origin> {
         })
 }
 
-/// Provenance of a register spelled out in a macro body.
+/// Provenance of a register spelled out in a macro body (including `r10` so
+/// hardcoded or nested writes to the read-only frame pointer are caught).
 fn hardcoded_origin(tok: &str) -> Option<Origin> {
-    parse_reg(tok).filter(|r| *r < 10).map(Origin::Hardcoded)
+    parse_reg(tok).filter(|r| *r <= 10).map(Origin::Hardcoded)
 }
 
 fn build_root_bindings(def: &MacroDef, args: &[String]) -> BTreeMap<String, BoundArg> {

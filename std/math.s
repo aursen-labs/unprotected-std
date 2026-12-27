@@ -191,14 +191,15 @@ std_divw_norm_\@:
   # r3 = v (top bit set), r1 = un32 (< v), r2 = un10 = (un1 << 32) | un0.
   # Digit 1: q1 = floor((un32 * 2^32 + un1) / v), r1 = un21 = remainder (< v).
   # Uses un21 = ((rhat << 32) | un1) - q1 * vn0 (mod 2^64), freeing r1 early.
+  # No explicit q >= 2^32 guard is needed: u < v forces q <= 2^32 + 1 and
+  # rhat + (q - 2^32) * vn1 < vn0 < 2^32, so q * vn0 <= (2^32 + 1)(2^32 - 1) < 2^64
+  # never wraps and q * vn0 > (rhat << 32) | un always forces a decrement.
   mov64 r0, r3
   rsh64 r0, 32
   mov64 r4, r1
   div64 r4, r0
   mov64 r5, r1
   mod64 r5, r0
-  lddw r1, 0x100000000
-  jge r4, r1, std_divw_q1_dec_\@
 std_divw_q1_chk_\@:
   mov64 r1, r5
   lsh64 r1, 32
@@ -208,13 +209,11 @@ std_divw_q1_chk_\@:
   mov32 r0, r3
   mul64 r0, r4
   jle r0, r1, std_divw_q1_done_\@
-std_divw_q1_dec_\@:
   sub64 r4, 1
   mov64 r0, r3
   rsh64 r0, 32
   add64 r5, r0
   lddw r1, 0x100000000
-  jge r4, r1, std_divw_q1_dec_\@
   jlt r5, r1, std_divw_q1_chk_\@
   mov64 r1, r5
   lsh64 r1, 32
@@ -238,8 +237,6 @@ std_divw_q1_done_\@:
   div64 r4, r0
   mov64 r5, r1
   mod64 r5, r0
-  lddw r1, 0x100000000
-  jge r4, r1, std_divw_q0_dec_\@
 std_divw_q0_chk_\@:
   mov64 r1, r5
   lsh64 r1, 32
@@ -248,13 +245,11 @@ std_divw_q0_chk_\@:
   mov32 r0, r3
   mul64 r0, r4
   jle r0, r1, std_divw_q0_sub_\@
-std_divw_q0_dec_\@:
   sub64 r4, 1
   mov64 r0, r3
   rsh64 r0, 32
   add64 r5, r0
   lddw r1, 0x100000000
-  jge r4, r1, std_divw_q0_dec_\@
   jlt r5, r1, std_divw_q0_chk_\@
   # rhat >= 2^32 and q0 < 2^32 => r_norm >= 2^64 - (2^32 - 1)^2 > 0.
   mov64 r1, 1
@@ -272,9 +267,9 @@ std_divw_q0_done_\@:
 #   1. a, b < 2^32   -> single mul64 + div64 (~11 CU)
 #   2. a * b < 2^64  -> single div64 (~33 CU)
 #   3. denom < 2^32  -> 2-step radix-2^32 div64 (~46 CU; covers bps / 1e6 / 1e9)
-#   4. denom >= 2^32 -> normalized radix-2^32 Knuth division (~72-148 CU)
+#   4. denom >= 2^32 -> normalized radix-2^32 Knuth division (~68-140 CU)
 #
-# Inline footprint is ~1.26 KiB per call site; if invoked at many sites, wrap in
+# Inline footprint is ~1.20 KiB per call site; if invoked at many sites, wrap in
 # a local subroutine to share the code.
 #
 # Registers: \a, \b, \denom must live outside r0-r5 (e.g. r6-r9). Clobbers
@@ -328,7 +323,7 @@ std_mul_div_done_\@:
 
 # Exact 128-bit ceil((a * b) / denom) -> \dst, exiting \err if denom == 0 or
 # ceiling quotient >= 2^64. Shares the same four paths as STD_MUL_DIV
-# (~15 / ~37 / ~52 / ~73-151 CU; ~1.38 KiB inline footprint per call site).
+# (~14 / ~36 / ~51 / ~69-143 CU; ~1.32 KiB inline footprint per call site).
 #
 # Registers: \a, \b, \denom must live outside r0-r5 (e.g. r6-r9). Clobbers
 # r0-r5.
