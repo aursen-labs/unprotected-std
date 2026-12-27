@@ -1,15 +1,23 @@
-//! Phase 1 (1-to-1 `.s` naming layer) + Phase 2 (static register safety).
+//! Phase 1 (1-to-1 `.s` naming layer) + Phase 2 (static register safety) +
+//! Phase 3 (named macro arguments, `pda.seeds`, load/store width checks).
 //!
 //! Every source line lowers to exactly one output line so `sbpf` diagnostics
 //! continue pointing at original source lines. Zero hidden runtime
 //! instructions or CU overhead are ever emitted.
 
 use {
-    crate::safety::{
-        InsnEffect, MacroTable, analyze_macro_call, classify_insn, parse_reg, split_mnemonic,
-        split_operands,
+    crate::{
+        find_builtin_module, is_use,
+        safety::{
+            InsnEffect, MacroTable, analyze_macro_call, classify_insn, is_cond_branch,
+            is_plain_ident as is_ident, parse_reg, split_mnemonic, split_operands, strip_keyword,
+        },
+        split_list, strip_comment,
     },
-    std::collections::{BTreeMap, BTreeSet},
+    std::{
+        collections::{BTreeMap, BTreeSet},
+        fmt,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +32,7 @@ enum FieldWidth {
 impl FieldWidth {
     fn byte_len(self) -> u64 {
         match self {
-            FieldWidth::Scalar(n) | FieldWidth::Bytes(n) => n,
+            Self::Scalar(n) | Self::Bytes(n) => n,
         }
     }
 }
@@ -63,14 +71,13 @@ enum RegType {
     Struct(String),
 }
 
-impl RegType {
-    fn display(&self) -> String {
+impl fmt::Display for RegType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RegType::Raw => "Raw".to_string(),
-            RegType::Account(None) => "Account".to_string(),
-            RegType::Account(Some(s)) => format!("Account<{s}>"),
-            RegType::Accounts(s) => s.clone(),
-            RegType::Struct(s) => s.clone(),
+            Self::Raw => f.write_str("Raw"),
+            Self::Account(None) => f.write_str("Account"),
+            Self::Account(Some(s)) => write!(f, "Account<{s}>"),
+            Self::Accounts(s) | Self::Struct(s) => f.write_str(s),
         }
     }
 }
@@ -103,51 +110,18 @@ struct ProcState {
     proc_name: String,
     frame: BTreeMap<String, FrameSlot>,
     live_by_name: BTreeMap<String, AliasBinding>,
+    /// Inverse of `live_by_name`; `bind` and `kill_reg` keep the two in sync.
     live_by_reg: [Option<String>; 10],
     dead: BTreeMap<String, DeadAlias>,
 }
 
 impl ProcState {
-    fn reset_proc(&mut self, name: String) {
-        self.in_proc = true;
-        self.proc_name = name;
-        self.frame.clear();
-        self.live_by_name.clear();
-        self.live_by_reg = std::array::from_fn(|_| None);
-        self.dead.clear();
-    }
-
-    fn clear_proc(&mut self) {
-        self.in_proc = false;
-        self.proc_name.clear();
-        self.frame.clear();
-        self.live_by_name.clear();
-        self.live_by_reg = std::array::from_fn(|_| None);
-        self.dead.clear();
-    }
-
     fn bind(&mut self, name: String, reg: u8, ty: RegType, line: usize, reason: &str) {
         // If `name` was previously live on a different register, detach it from the old reg.
-        if let Some(prev) = self.live_by_name.remove(&name)
-            && self.live_by_reg[prev.reg as usize].as_deref() == Some(name.as_str())
-        {
+        if let Some(prev) = self.live_by_name.remove(&name) {
             self.live_by_reg[prev.reg as usize] = None;
         }
-        // Kill any prior alias sitting on `reg`.
-        if let Some(old_name) = self.live_by_reg[reg as usize].take()
-            && old_name != name
-            && let Some(old_binding) = self.live_by_name.remove(&old_name)
-        {
-            self.dead.insert(
-                old_name,
-                DeadAlias {
-                    reg: old_binding.reg,
-                    ty: old_binding.ty,
-                    line,
-                    reason: reason.to_string(),
-                },
-            );
-        }
+        self.kill_reg(reg, line, reason);
         self.dead.remove(&name);
         self.live_by_reg[reg as usize] = Some(name.clone());
         self.live_by_name.insert(name, AliasBinding { reg, ty });
@@ -157,14 +131,14 @@ impl ProcState {
         if reg >= 10 {
             return;
         }
-        if let Some(old_name) = self.live_by_reg[reg as usize].take()
-            && let Some(old_binding) = self.live_by_name.remove(&old_name)
+        if let Some(name) = self.live_by_reg[reg as usize].take()
+            && let Some(AliasBinding { reg, ty }) = self.live_by_name.remove(&name)
         {
             self.dead.insert(
-                old_name,
+                name,
                 DeadAlias {
-                    reg: old_binding.reg,
-                    ty: old_binding.ty,
+                    reg,
+                    ty,
                     line,
                     reason: reason.to_string(),
                 },
@@ -172,24 +146,13 @@ impl ProcState {
         }
     }
 
+    /// Returns whether `name` was live.
     fn kill_name(&mut self, name: &str, line: usize, reason: &str) -> bool {
-        if let Some(binding) = self.live_by_name.remove(name) {
-            if self.live_by_reg[binding.reg as usize].as_deref() == Some(name) {
-                self.live_by_reg[binding.reg as usize] = None;
-            }
-            self.dead.insert(
-                name.to_string(),
-                DeadAlias {
-                    reg: binding.reg,
-                    ty: binding.ty,
-                    line,
-                    reason: reason.to_string(),
-                },
-            );
-            true
-        } else {
-            false
-        }
+        let Some(reg) = self.live_by_name.get(name).map(|b| b.reg) else {
+            return false;
+        };
+        self.kill_reg(reg, line, reason);
+        true
     }
 
     fn revive(&mut self, name: &str, line: usize) -> Result<(), String> {
@@ -247,13 +210,8 @@ struct PendingRebind {
 enum ArgKind {
     LiveAlias { name: String },
     RawReg(u8),
-    Rebind,
     Other,
 }
-
-/// Lookup helper for suggesting which `std.*` module provides an unimported
-/// dotted symbol.
-pub type StdHintFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Output of [`lower_and_check`]: the 1-to-1 lowered program source plus any
 /// synthesized helper macros (such as `pda.seeds` expansions) to place in the
@@ -269,14 +227,9 @@ pub struct Lowered {
 ///
 /// `macros` contains all macros and symbols imported via `.use` (plus local
 /// definitions from `src`).
-pub fn lower_and_check(
-    src: &str,
-    macros: &MacroTable,
-    std_hint: StdHintFn<'_>,
-) -> Result<Lowered, String> {
+pub fn lower_and_check(src: &str, macros: &MacroTable) -> Result<Lowered, String> {
     let mut lowerer = Lowerer {
         macros,
-        std_hint,
         structs: builtin_structs(),
         accounts: BTreeMap::new(),
         local_symbols: BTreeSet::new(),
@@ -325,7 +278,6 @@ pub fn lower_and_check(
 
 struct Lowerer<'a> {
     macros: &'a MacroTable,
-    std_hint: StdHintFn<'a>,
     structs: BTreeMap<String, StructDef>,
     accounts: BTreeMap<String, AccountsDef>,
     local_symbols: BTreeSet<String>,
@@ -335,7 +287,7 @@ struct Lowerer<'a> {
     pda_seeds_counter: usize,
 }
 
-impl<'a> Lowerer<'a> {
+impl Lowerer<'_> {
     fn is_known_symbol(&self, sym: &str) -> bool {
         self.macros.symbols.contains(sym) || self.local_symbols.contains(sym)
     }
@@ -359,26 +311,19 @@ impl<'a> Lowerer<'a> {
 
         // Inside declarative blocks: `.struct`, `.accounts`, `.frame`.
         if !matches!(self.block, BlockState::Top) {
-            return self.process_block_line(line, trimmed, indent, &at, line_no);
+            return self.process_block_line(line, trimmed, indent, &at);
         }
 
-        // Blank or comment-only line
-        if trimmed.is_empty() {
+        // `.use` lines are handled by the expander.
+        if trimmed.is_empty() || is_use(trimmed) {
             return Ok(line.to_string());
         }
 
-        // Pass `.use` lines through untouched (handled by expander).
-        if is_use_line(trimmed) {
-            return Ok(line.to_string());
-        }
-
-        // Track entering `.macro`
         if strip_keyword(trimmed, ".macro").is_some() {
             self.block = BlockState::InMacro;
             return Ok(line.to_string());
         }
 
-        // Declarative block openings
         if let Some(rest) = match_directive(trimmed, ".struct") {
             let name = rest.trim();
             if !is_ident(name) {
@@ -434,18 +379,18 @@ impl<'a> Lowerer<'a> {
 
         // `.proc <label> [, <AccountsType>]`
         if let Some(rest) = match_directive(trimmed, ".proc") {
-            let parts: Vec<&str> = rest
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let parts = split_list(rest);
             if parts.is_empty() || parts.len() > 2 || !is_ident(parts[0]) {
                 return Err(format!(
                     "{at}: malformed `.proc` — expected `.proc <label> [, <AccountsType>]`"
                 ));
             }
             let label = parts[0];
-            self.proc_state.reset_proc(label.to_string());
+            self.proc_state = ProcState {
+                in_proc: true,
+                proc_name: label.to_string(),
+                ..ProcState::default()
+            };
             self.local_symbols.insert(label.to_string());
             if let Some(&accts_name) = parts.get(1) {
                 if !self.accounts.contains_key(accts_name) {
@@ -468,7 +413,7 @@ impl<'a> Lowerer<'a> {
             if !rest.is_empty() {
                 return Err(format!("{at}: unexpected arguments `{rest}` on `.endproc`"));
             }
-            self.proc_state.clear_proc();
+            self.proc_state = ProcState::default();
             return Ok(format!("{indent}# .endproc"));
         }
 
@@ -500,11 +445,7 @@ impl<'a> Lowerer<'a> {
 
         // `.live name1 [, name2, ...]` — control-flow join escape hatch
         if let Some(rest) = match_directive(trimmed, ".live") {
-            let names: Vec<&str> = rest
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let names = split_list(rest);
             if names.is_empty() {
                 return Err(format!("{at}: `.live` requires at least one alias name"));
             }
@@ -519,11 +460,7 @@ impl<'a> Lowerer<'a> {
 
         // `.unbind name1 [, name2, ...]`
         if let Some(rest) = match_directive(trimmed, ".unbind") {
-            let names: Vec<&str> = rest
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let names = split_list(rest);
             if names.is_empty() {
                 return Err(format!("{at}: `.unbind` requires at least one alias name"));
             }
@@ -557,7 +494,7 @@ impl<'a> Lowerer<'a> {
 
         // Section switch ends active `.proc` scope (e.g. `.rodata` after code).
         if matches!(trimmed, ".rodata" | ".data" | ".bss") || trimmed.starts_with(".section") {
-            self.proc_state.clear_proc();
+            self.proc_state = ProcState::default();
             return Ok(line.to_string());
         }
 
@@ -568,7 +505,7 @@ impl<'a> Lowerer<'a> {
                 if is_ident(sym_t) {
                     self.local_symbols.insert(sym_t.to_string());
                 }
-                let val_lowered = self.lower_const_expr(val.trim(), &at)?;
+                let val_lowered = self.lower_expr(val.trim(), &at, false)?;
                 return Ok(format!("{indent}.equ {sym_t}, {val_lowered}{comment}"));
             }
             return Ok(line.to_string());
@@ -607,14 +544,12 @@ impl<'a> Lowerer<'a> {
         trimmed: &str,
         indent: &str,
         at: &str,
-        line_no: usize,
     ) -> Result<String, String> {
         if trimmed.is_empty() {
             return Ok(line.to_string());
         }
         if trimmed == ".end" {
-            let finished = std::mem::replace(&mut self.block, BlockState::Top);
-            match finished {
+            match std::mem::replace(&mut self.block, BlockState::Top) {
                 BlockState::InStruct {
                     name,
                     offset,
@@ -659,7 +594,6 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Inside block body
         match &mut self.block {
             BlockState::InStruct {
                 name,
@@ -713,17 +647,13 @@ impl<'a> Lowerer<'a> {
                         "{at}: duplicate account `{aname}` in `.accounts {name}`"
                     ));
                 }
-                let data_struct = match atype_opt {
-                    Some(sname) => {
-                        if !self.structs.contains_key(sname) {
-                            return Err(format!(
-                                "{at}: unknown struct `{sname}` for account `{aname}` in `.accounts {name}`"
-                            ));
-                        }
-                        Some(sname.to_string())
-                    }
-                    None => None,
-                };
+                if let Some(sname) = atype_opt
+                    && !self.structs.contains_key(sname)
+                {
+                    return Err(format!(
+                        "{at}: unknown struct `{sname}` for account `{aname}` in `.accounts {name}`"
+                    ));
+                }
                 let idx = slots.len();
                 let off = (idx as u64) * 8;
                 let sym = format!("{name}__{aname}");
@@ -731,7 +661,7 @@ impl<'a> Lowerer<'a> {
                 by_name.insert(aname.to_string(), idx);
                 slots.push(AccountSlot {
                     sym: sym.clone(),
-                    data_struct,
+                    data_struct: atype_opt.map(str::to_string),
                 });
                 Ok(format!("{indent}.equ {sym}, {off}"))
             }
@@ -744,7 +674,7 @@ impl<'a> Lowerer<'a> {
                         self.proc_state.proc_name
                     ));
                 }
-                let (size, width, reg_type) = self.parse_frame_slot_type(type_str, at)?;
+                let (width, reg_type) = self.parse_frame_slot_type(type_str, at)?;
                 let sym = format!("__frame_{}_{}", self.proc_state.proc_name, slot_name);
                 self.local_symbols.insert(sym.clone());
                 self.proc_state.frame.insert(
@@ -756,8 +686,10 @@ impl<'a> Lowerer<'a> {
                         reg_type,
                     },
                 );
-                let _ = line_no;
-                Ok(format!("{indent}STD_STACK_ALLOC {sym}, {size}"))
+                Ok(format!(
+                    "{indent}STD_STACK_ALLOC {sym}, {}",
+                    width.byte_len()
+                ))
             }
             BlockState::Top | BlockState::InMacro => unreachable!(),
         }
@@ -770,61 +702,33 @@ impl<'a> Lowerer<'a> {
         line_no: usize,
         comment: &str,
     ) -> Result<String, String> {
-        let (raw_mnemonic, rest) = split_mnemonic(stmt);
-        let display_mnemonic = raw_mnemonic;
+        let (display_mnemonic, rest) = split_mnemonic(stmt);
 
         // 0. Synthesized `pda.seeds` helper (1-to-1 call to a prelude macro).
-        if raw_mnemonic == "pda.seeds" {
+        if display_mnemonic == "pda.seeds" {
             return self.lower_pda_seeds(rest, at, line_no);
         }
 
         // 1. Resolve dotted namespace mnemonic (e.g. `require.signer` -> `STD_REQUIRE_SIGNER`)
-        let lowered_mnemonic = if raw_mnemonic.contains('.') {
-            self.resolve_dotted_symbol(raw_mnemonic, at)?
+        let lowered_mnemonic = if display_mnemonic.contains('.') {
+            self.resolve_dotted_symbol(display_mnemonic, at)?
         } else {
-            raw_mnemonic.to_string()
+            display_mnemonic.to_string()
         };
 
         let is_macro = self.macros.macros.contains_key(&lowered_mnemonic);
-        let insn_effect = if is_macro {
-            InsnEffect::Unknown
-        } else {
-            classify_insn(&lowered_mnemonic)
-        };
-        let keep_string_literals = matches!(lowered_mnemonic.as_str(), "DEF_STR");
-        let is_branch_or_call = matches!(
-            lowered_mnemonic.to_ascii_lowercase().as_str(),
-            "ja" | "call"
-                | "jeq"
-                | "jne"
-                | "jgt"
-                | "jge"
-                | "jlt"
-                | "jle"
-                | "jset"
-                | "jsgt"
-                | "jsge"
-                | "jslt"
-                | "jsle"
-                | "jeq32"
-                | "jne32"
-                | "jgt32"
-                | "jge32"
-                | "jlt32"
-                | "jle32"
-                | "jset32"
-                | "jsgt32"
-                | "jsge32"
-                | "jslt32"
-                | "jsle32"
-        );
+        let keep_string_literals = lowered_mnemonic == "DEF_STR";
+        let is_ja_or_call = ["ja", "call"]
+            .iter()
+            .any(|m| lowered_mnemonic.eq_ignore_ascii_case(m));
+        let is_branch_or_call =
+            is_ja_or_call || is_cond_branch(&lowered_mnemonic.to_ascii_lowercase());
 
-        let raw_ops = split_operands(rest);
         let (raw_ops, named_arg_positions) = self.reorder_named_macro_args(
             &lowered_mnemonic,
             display_mnemonic,
             is_macro,
-            raw_ops,
+            &split_operands(rest),
             at,
         )?;
         let mut lowered_args: Vec<String> = Vec::with_capacity(raw_ops.len());
@@ -844,12 +748,9 @@ impl<'a> Lowerer<'a> {
             if op.is_empty() {
                 continue;
             }
-            // Don't treat branch/call label targets as register aliases!
-            let is_label_target = is_branch_or_call
-                && ((lowered_mnemonic.eq_ignore_ascii_case("ja")
-                    || lowered_mnemonic.eq_ignore_ascii_case("call"))
-                    && op_idx == 0
-                    || (op_idx == 2));
+            // Branch/call label targets are never register aliases.
+            let is_label_target =
+                (is_ja_or_call && op_idx == 0) || (is_branch_or_call && op_idx == 2);
             if is_label_target && is_ident(op) {
                 lowered_args.push(op.to_string());
                 arg_kinds.push(ArgKind::Other);
@@ -866,7 +767,7 @@ impl<'a> Lowerer<'a> {
                     explicit_ty,
                 });
                 lowered_args.push(format!("r{reg}"));
-                arg_kinds.push(ArgKind::Rebind);
+                arg_kinds.push(ArgKind::Other);
                 continue;
             }
 
@@ -879,10 +780,10 @@ impl<'a> Lowerer<'a> {
                 {
                     check_mem_width(display_mnemonic, insn_w, kind, field_label, *fwidth, at)?;
                 }
-                if op_idx == 0 && mem.frame_slot.is_some() {
+                if op_idx == 0 {
                     stored_frame_slot = mem.frame_slot;
                 }
-                if op_idx == 1 && inferred_mem_rhs_type.is_none() {
+                if op_idx == 1 {
                     inferred_mem_rhs_type = mem.inferred_ty;
                 }
                 lowered_args.push(mem.text);
@@ -899,7 +800,7 @@ impl<'a> Lowerer<'a> {
             }
 
             // Standalone alias field access outside brackets: `escrow.data.maker` / `maker.key`
-            // -> expands to `(rN, offset)` pair!
+            // -> expands to a `(rN, offset)` pair
             if let Some((reg_str, off_str)) = self.try_lower_pair_operand(op, at)? {
                 if named_arg_positions.contains(&op_idx) {
                     return Err(format!(
@@ -925,7 +826,7 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 if let Some(binding) = self.proc_state.live_by_name.get(op) {
-                    if op_idx == 1 && inferred_reg_rhs_type.is_none() {
+                    if op_idx == 1 {
                         inferred_reg_rhs_type = Some(binding.ty.clone());
                     }
                     lowered_args.push(format!("r{}", binding.reg));
@@ -949,9 +850,8 @@ impl<'a> Lowerer<'a> {
             arg_kinds.push(ArgKind::Other);
         }
 
-        // 2. Apply register safety checks & effects!
+        // 2. Apply register safety checks & effects.
         if is_macro {
-            // Run derived clobber + macro-arg aliasing lint!
             let effect = analyze_macro_call(
                 self.macros,
                 &lowered_mnemonic,
@@ -1063,7 +963,7 @@ impl<'a> Lowerer<'a> {
                             if !preserves_type {
                                 let reason = format!(
                                     "modified by `{display_mnemonic}` (invalidating `{}` pointer)",
-                                    binding.ty.display()
+                                    binding.ty
                                 );
                                 self.proc_state.kill_reg(r, line_no, &reason);
                             }
@@ -1073,7 +973,6 @@ impl<'a> Lowerer<'a> {
                 }
             }
 
-            // Apply inline rebindings
             for rb in pending_rebinds {
                 let ty = rb
                     .explicit_ty
@@ -1083,7 +982,6 @@ impl<'a> Lowerer<'a> {
                 self.proc_state.bind(rb.name, rb.reg, ty, line_no, &reason);
             }
         } else {
-            // Primitive sBPF instruction
             let is_mov64 = matches!(
                 lowered_mnemonic.to_ascii_lowercase().as_str(),
                 "mov" | "mov64"
@@ -1097,15 +995,13 @@ impl<'a> Lowerer<'a> {
                 None
             };
 
-            match insn_effect {
+            match classify_insn(&lowered_mnemonic) {
                 InsnEffect::WriteDst | InsnEffect::ReadWriteDst => {
-                    for rb in &pending_rebinds {
-                        if rb.arg_idx != 0 {
-                            return Err(format!(
-                                "{at}: inline register binding `{}=r{}` is only allowed on the destination operand of `{display_mnemonic}`",
-                                rb.name, rb.reg
-                            ));
-                        }
+                    if let Some(rb) = pending_rebinds.iter().find(|rb| rb.arg_idx != 0) {
+                        return Err(format!(
+                            "{at}: inline register binding `{}=r{}` is only allowed on the destination operand of `{display_mnemonic}`",
+                            rb.name, rb.reg
+                        ));
                     }
                     if let Some(rb) = pending_rebinds.into_iter().next() {
                         let ty = rb
@@ -1128,15 +1024,14 @@ impl<'a> Lowerer<'a> {
                             let r = binding.reg;
                             let reason = format!(
                                 "overwritten by `{display_mnemonic}` (invalidating `{}` pointer)",
-                                binding.ty.display()
+                                binding.ty
                             );
                             self.proc_state.kill_reg(r, line_no, &reason);
                         }
                     }
                 }
                 InsnEffect::Call => {
-                    if !pending_rebinds.is_empty() {
-                        let rb = &pending_rebinds[0];
+                    if let Some(rb) = pending_rebinds.first() {
                         return Err(format!(
                             "{at}: inline register binding `{}=r{}` is not allowed on `{display_mnemonic}`",
                             rb.name, rb.reg
@@ -1148,8 +1043,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 InsnEffect::ReadOnly | InsnEffect::Exit | InsnEffect::Unknown => {
-                    if !pending_rebinds.is_empty() {
-                        let rb = &pending_rebinds[0];
+                    if let Some(rb) = pending_rebinds.first() {
                         return Err(format!(
                             "{at}: inline register binding `{}=r{}` is not allowed on `{display_mnemonic}`",
                             rb.name, rb.reg
@@ -1196,17 +1090,24 @@ impl<'a> Lowerer<'a> {
                 "{at}: malformed `{directive}` — expected `{directive} <name> = rN [: Type]`"
             ));
         };
+        self.parse_binding(lhs, rhs, at)
+    }
+
+    /// Parse the two sides of `name = rN [: Type]`.
+    fn parse_binding(
+        &self,
+        lhs: &str,
+        rhs: &str,
+        at: &str,
+    ) -> Result<(String, u8, Option<RegType>), String> {
         let name = lhs.trim();
         validate_alias_name(name, at)?;
         let (reg_str, ty_str) = match rhs.split_once(':') {
-            Some((r, t)) => (r.trim(), Some(t.trim())),
+            Some((r, t)) => (r.trim(), Some(t)),
             None => (rhs.trim(), None),
         };
         let reg = parse_bindable_reg(reg_str, at)?;
-        let ty = match ty_str {
-            Some(t) => Some(self.parse_reg_type(t, at)?),
-            None => None,
-        };
+        let ty = ty_str.map(|t| self.parse_reg_type(t, at)).transpose()?;
         Ok((name.to_string(), reg, ty))
     }
 
@@ -1225,18 +1126,7 @@ impl<'a> Lowerer<'a> {
         if rhs.starts_with('=') || lhs.ends_with('!') || lhs.ends_with('<') || lhs.ends_with('>') {
             return Ok(None);
         }
-        let name = lhs.trim();
-        validate_alias_name(name, at)?;
-        let (reg_str, ty_str) = match rhs.split_once(':') {
-            Some((r, t)) => (r.trim(), Some(t.trim())),
-            None => (rhs.trim(), None),
-        };
-        let reg = parse_bindable_reg(reg_str, at)?;
-        let ty = match ty_str {
-            Some(t) => Some(self.parse_reg_type(t, at)?),
-            None => None,
-        };
-        Ok(Some((name.to_string(), reg, ty)))
+        self.parse_binding(lhs, rhs, at).map(Some)
     }
 
     fn parse_reg_type(&self, t: &str, at: &str) -> Result<RegType, String> {
@@ -1266,20 +1156,16 @@ impl<'a> Lowerer<'a> {
         Err(format!("{at}: unknown register type `{t}`"))
     }
 
-    fn parse_frame_slot_type(
-        &self,
-        t: &str,
-        at: &str,
-    ) -> Result<(u64, FieldWidth, RegType), String> {
+    fn parse_frame_slot_type(&self, t: &str, at: &str) -> Result<(FieldWidth, RegType), String> {
         let t = t.trim();
         if let Ok(n) = parse_u64_lit(t) {
             if n == 0 {
                 return Err(format!("{at}: `.frame` slot size must be > 0"));
             }
-            return Ok((n, FieldWidth::Bytes(n), RegType::Raw));
+            return Ok((FieldWidth::Bytes(n), RegType::Raw));
         }
         if t == "Account" {
-            return Ok((8, FieldWidth::Scalar(8), RegType::Account(None)));
+            return Ok((FieldWidth::Scalar(8), RegType::Account(None)));
         }
         if let Some(inner) = t.strip_prefix("Account<").and_then(|s| s.strip_suffix('>')) {
             let inner = inner.trim();
@@ -1289,36 +1175,26 @@ impl<'a> Lowerer<'a> {
                 ));
             }
             return Ok((
-                8,
                 FieldWidth::Scalar(8),
                 RegType::Account(Some(inner.to_string())),
             ));
         }
         if self.accounts.contains_key(t) {
-            return Ok((8, FieldWidth::Scalar(8), RegType::Accounts(t.to_string())));
+            return Ok((FieldWidth::Scalar(8), RegType::Accounts(t.to_string())));
         }
         if let Some(s) = self.structs.get(t) {
-            return Ok((
-                s.size,
-                FieldWidth::Bytes(s.size),
-                RegType::Struct(t.to_string()),
-            ));
+            return Ok((FieldWidth::Bytes(s.size), RegType::Struct(t.to_string())));
         }
         if let Some(w) = parse_type_width(t, &self.structs) {
-            return Ok((w.byte_len(), w, RegType::Raw));
+            return Ok((w, RegType::Raw));
         }
         Err(format!("{at}: unknown `.frame` slot type `{t}`"))
     }
 
     fn lower_mem_operand(&self, op: &str, at: &str) -> Result<LoweredMem, String> {
         let inner = op[1..op.len() - 1].trim();
-        // Split leading term from optional `+ tail` / `- tail`
         let (head, tail) = split_mem_head(inner);
-        let lowered_tail = if tail.is_empty() {
-            String::new()
-        } else {
-            self.lower_mem_tail(tail, at)?
-        };
+        let lowered_tail = self.lower_expr(tail, at, false)?;
 
         // `[sp.<slot>]` or `[sp.<slot>.<field>]`
         if let Some(sp_rest) = head.strip_prefix("sp.") {
@@ -1396,36 +1272,20 @@ impl<'a> Lowerer<'a> {
         // `[alias]` or `[alias + disp]`
         if is_ident(head) {
             if parse_reg(head).is_some() {
-                return Ok(LoweredMem {
-                    text: format!("[{head}{lowered_tail}]"),
-                    inferred_ty: None,
-                    frame_slot: None,
-                    field_info: None,
-                });
+                return Ok(LoweredMem::untyped(format!("[{head}{lowered_tail}]")));
             }
             if let Some(binding) = self.proc_state.live_by_name.get(head) {
-                return Ok(LoweredMem {
-                    text: format!("[r{}{lowered_tail}]", binding.reg),
-                    inferred_ty: None,
-                    frame_slot: None,
-                    field_info: None,
-                });
+                return Ok(LoweredMem::untyped(format!(
+                    "[r{}{lowered_tail}]",
+                    binding.reg
+                )));
             }
             if self.proc_state.dead.contains_key(head) {
                 return Err(self.proc_state.dead_error(head, at));
             }
         }
 
-        Ok(LoweredMem {
-            text: format!("[{head}{lowered_tail}]"),
-            inferred_ty: None,
-            frame_slot: None,
-            field_info: None,
-        })
-    }
-
-    fn lower_mem_tail(&self, tail: &str, at: &str) -> Result<String, String> {
-        self.lower_expr(tail, at, false)
+        Ok(LoweredMem::untyped(format!("[{head}{lowered_tail}]")))
     }
 
     /// Resolve `alias.field` or `alias.data.field` into
@@ -1447,6 +1307,32 @@ impl<'a> Lowerer<'a> {
             return Err(format!("{at}: unknown register alias `{base}` in `{expr}`"));
         };
         let reg = binding.reg;
+        let header_field = || {
+            account_header_field(parts[1]).map(|(hdr, width)| {
+                (
+                    reg,
+                    hdr.to_string(),
+                    None,
+                    format!("Account.{}", parts[1]),
+                    width,
+                )
+            })
+        };
+        let data_field = |sname: &str| {
+            let Some(f) = self.structs[sname].fields.get(parts[2]) else {
+                return Err(format!(
+                    "{at}: struct `{sname}` has no field `{}` in `{expr}`",
+                    parts[2]
+                ));
+            };
+            Ok((
+                reg,
+                format!("ACCT_DATA + {}", f.sym),
+                None,
+                format!("{sname}.{}", parts[2]),
+                f.width,
+            ))
+        };
 
         match &binding.ty {
             RegType::Accounts(layout_name) => {
@@ -1483,29 +1369,10 @@ impl<'a> Lowerer<'a> {
                             "{at}: account `{base}` has no struct type for `{expr}` (bind it in `.accounts` or `.let {base} = r{reg} : Account<Struct>`)"
                         ));
                     };
-                    let sdef = &self.structs[sname];
-                    let Some(f) = sdef.fields.get(parts[2]) else {
-                        return Err(format!(
-                            "{at}: struct `{sname}` has no field `{}` in `{expr}`",
-                            parts[2]
-                        ));
-                    };
-                    return Ok((
-                        reg,
-                        format!("ACCT_DATA + {}", f.sym),
-                        None,
-                        format!("{sname}.{}", parts[2]),
-                        f.width,
-                    ));
+                    return data_field(sname);
                 }
-                if let Some((hdr, width)) = account_header_field(parts[1]) {
-                    return Ok((
-                        reg,
-                        hdr.to_string(),
-                        None,
-                        format!("Account.{}", parts[1]),
-                        width,
-                    ));
+                if let Some(field) = header_field() {
+                    return Ok(field);
                 }
                 if let Some(sname) = opt_struct
                     && self.structs[sname].fields.contains_key(parts[1])
@@ -1521,26 +1388,13 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             RegType::Struct(sname) => {
-                let sdef = &self.structs[sname];
                 if parts.len() == 3 {
                     if parts[1] != "data" {
                         return Err(format!("{at}: invalid field access `{expr}`"));
                     }
-                    let Some(f) = sdef.fields.get(parts[2]) else {
-                        return Err(format!(
-                            "{at}: struct `{sname}` has no field `{}` in `{expr}`",
-                            parts[2]
-                        ));
-                    };
-                    return Ok((
-                        reg,
-                        format!("ACCT_DATA + {}", f.sym),
-                        None,
-                        format!("{sname}.{}", parts[2]),
-                        f.width,
-                    ));
+                    return data_field(sname);
                 }
-                if let Some(f) = sdef.fields.get(parts[1]) {
+                if let Some(f) = self.structs[sname].fields.get(parts[1]) {
                     return Ok((
                         reg,
                         f.sym.clone(),
@@ -1549,19 +1403,12 @@ impl<'a> Lowerer<'a> {
                         f.width,
                     ));
                 }
-                if let Some((hdr, width)) = account_header_field(parts[1]) {
-                    return Ok((
-                        reg,
-                        hdr.to_string(),
-                        None,
-                        format!("Account.{}", parts[1]),
-                        width,
-                    ));
-                }
-                Err(format!(
-                    "{at}: struct `{sname}` has no field `{}` in `{expr}`",
-                    parts[1]
-                ))
+                header_field().ok_or_else(|| {
+                    format!(
+                        "{at}: struct `{sname}` has no field `{}` in `{expr}`",
+                        parts[1]
+                    )
+                })
             }
             RegType::Raw => Err(format!(
                 "{at}: register alias `{base}` (r{reg}) is untyped — cannot access `{expr}`"
@@ -1594,10 +1441,6 @@ impl<'a> Lowerer<'a> {
             return Ok(Some((format!("r{reg}"), off_expr)));
         }
         Ok(None)
-    }
-
-    fn lower_const_expr(&self, expr: &str, at: &str) -> Result<String, String> {
-        self.lower_expr(expr, at, false)
     }
 
     /// Lower dotted constants, type constants (`Escrow.size`, `MakeAccts.len`),
@@ -1704,7 +1547,7 @@ impl<'a> Lowerer<'a> {
 
     /// Resolve a dotted std namespace name (`require.signer`, `err.invalid_argument`,
     /// `sys.transfer`, `spl.*`, `pda.*`, `sysvar.*`, `acct.*`, `cpi.*`, `std.*`, etc.)
-    /// against `known_symbols`, reporting the original dotted name on error.
+    /// against the known symbols, reporting the original dotted name on error.
     fn resolve_dotted_symbol(&self, tok: &str, at: &str) -> Result<String, String> {
         let Some((ns, member)) = tok.split_once('.') else {
             return Err(format!("{at}: unknown symbol `{tok}`"));
@@ -1721,9 +1564,9 @@ impl<'a> Lowerer<'a> {
                 return Ok(cand.clone());
             }
         }
-        // Check if any candidate exists in builtin std modules that weren't `.use`d!
+        // Check if any candidate exists in builtin std modules that weren't `.use`d.
         for cand in &candidates {
-            if let Some(module) = (self.std_hint)(cand) {
+            if let Some(module) = find_builtin_module(cand) {
                 return Err(format!(
                     "{at}: `{tok}` is not imported — add `.use {module}` (or `.use std.lib`)"
                 ));
@@ -1734,7 +1577,7 @@ impl<'a> Lowerer<'a> {
 }
 
 /// Candidate `STD_*` / stdlib symbol names for a dotted namespace reference.
-pub fn namespace_candidates(ns: &str, member: &str) -> Vec<String> {
+fn namespace_candidates(ns: &str, member: &str) -> Vec<String> {
     let up = member.to_ascii_uppercase();
     match ns {
         "require" => vec![format!("STD_REQUIRE_{up}")],
@@ -1828,168 +1671,118 @@ fn account_header_field(field: &str) -> Option<(&'static str, FieldWidth)> {
 }
 
 fn builtin_structs() -> BTreeMap<String, StructDef> {
-    let mut map = BTreeMap::new();
-    let field_map = |entries: &[(&str, &str, FieldWidth)]| -> BTreeMap<String, StructField> {
-        entries
+    use FieldWidth::{Bytes, Scalar};
+
+    let def = |size, size_sym: &str, fields: &[(&str, &str, FieldWidth)]| StructDef {
+        size,
+        size_sym: size_sym.to_string(),
+        fields: fields
             .iter()
-            .map(|(k, v, w)| {
-                (
-                    (*k).to_string(),
-                    StructField {
-                        sym: (*v).to_string(),
-                        width: *w,
-                    },
-                )
+            .map(|&(name, sym, width)| {
+                let sym = sym.to_string();
+                (name.to_string(), StructField { sym, width })
             })
-            .collect()
+            .collect(),
     };
 
-    // SPL Token Account (std.spl, 165 bytes)
-    map.insert(
-        "Token".to_string(),
-        StructDef {
-            size: 165,
-            size_sym: "SPL_ACCT_SIZE".to_string(),
-            fields: field_map(&[
-                ("mint", "SPL_ACCT_MINT", FieldWidth::Bytes(32)),
-                ("owner", "SPL_ACCT_OWNER", FieldWidth::Bytes(32)),
-                ("amount", "SPL_ACCT_AMOUNT", FieldWidth::Scalar(8)),
-                (
-                    "delegate_opt",
-                    "SPL_ACCT_DELEGATE_OPT",
-                    FieldWidth::Scalar(4),
-                ),
-                ("delegate", "SPL_ACCT_DELEGATE", FieldWidth::Bytes(32)),
-                ("state", "SPL_ACCT_STATE", FieldWidth::Scalar(1)),
-                (
-                    "is_native_opt",
-                    "SPL_ACCT_IS_NATIVE_OPT",
-                    FieldWidth::Scalar(4),
-                ),
-                ("is_native", "SPL_ACCT_IS_NATIVE", FieldWidth::Scalar(8)),
-                (
-                    "delegated_amount",
-                    "SPL_ACCT_DELEGATED_AMOUNT",
-                    FieldWidth::Scalar(8),
-                ),
-                (
-                    "close_auth_opt",
-                    "SPL_ACCT_CLOSE_AUTH_OPT",
-                    FieldWidth::Scalar(4),
-                ),
-                ("close_auth", "SPL_ACCT_CLOSE_AUTH", FieldWidth::Bytes(32)),
-            ]),
-        },
-    );
-
-    // SPL Token Mint (std.spl, 82 bytes)
-    map.insert(
-        "Mint".to_string(),
-        StructDef {
-            size: 82,
-            size_sym: "SPL_MINT_SIZE".to_string(),
-            fields: field_map(&[
-                ("auth_opt", "SPL_MINT_AUTH_OPT", FieldWidth::Scalar(4)),
-                ("mint_auth_opt", "SPL_MINT_AUTH_OPT", FieldWidth::Scalar(4)),
-                ("auth", "SPL_MINT_AUTH", FieldWidth::Bytes(32)),
-                ("mint_auth", "SPL_MINT_AUTH", FieldWidth::Bytes(32)),
-                ("supply", "SPL_MINT_SUPPLY", FieldWidth::Scalar(8)),
-                ("decimals", "SPL_MINT_DECIMALS", FieldWidth::Scalar(1)),
-                ("is_init", "SPL_MINT_IS_INIT", FieldWidth::Scalar(1)),
-                ("is_initialized", "SPL_MINT_IS_INIT", FieldWidth::Scalar(1)),
-                (
-                    "freeze_auth_opt",
-                    "SPL_MINT_FREEZE_AUTH_OPT",
-                    FieldWidth::Scalar(4),
-                ),
-                ("freeze_auth", "SPL_MINT_FREEZE_AUTH", FieldWidth::Bytes(32)),
-            ]),
-        },
-    );
-
-    // Clock sysvar (std.sysvar, 40 bytes)
-    map.insert(
-        "Clock".to_string(),
-        StructDef {
-            size: 40,
-            size_sym: "CLOCK_SIZE".to_string(),
-            fields: field_map(&[
-                ("slot", "CLOCK_SLOT", FieldWidth::Scalar(8)),
-                (
-                    "epoch_start_timestamp",
-                    "CLOCK_EPOCH_START_TIMESTAMP",
-                    FieldWidth::Scalar(8),
-                ),
-                ("epoch", "CLOCK_EPOCH", FieldWidth::Scalar(8)),
-                (
-                    "leader_schedule_epoch",
-                    "CLOCK_LEADER_SCHEDULE_EPOCH",
-                    FieldWidth::Scalar(8),
-                ),
-                (
-                    "unix_timestamp",
-                    "CLOCK_UNIX_TIMESTAMP",
-                    FieldWidth::Scalar(8),
-                ),
-            ]),
-        },
-    );
-
-    // Rent sysvar (std.sysvar, 24 bytes)
-    map.insert(
-        "Rent".to_string(),
-        StructDef {
-            size: 24,
-            size_sym: "RENT_SIZE".to_string(),
-            fields: field_map(&[
-                (
-                    "lamports_per_byte",
-                    "RENT_LAMPORTS_PER_BYTE",
-                    FieldWidth::Scalar(8),
-                ),
-                (
-                    "exemption_threshold",
-                    "RENT_EXEMPTION_THRESHOLD",
-                    FieldWidth::Scalar(8),
-                ),
-                ("burn_percent", "RENT_BURN_PERCENT", FieldWidth::Scalar(1)),
-            ]),
-        },
-    );
-
-    // EpochSchedule sysvar (std.sysvar, 40 bytes)
-    map.insert(
-        "EpochSchedule".to_string(),
-        StructDef {
-            size: 40,
-            size_sym: "EPOCH_SCHEDULE_SIZE".to_string(),
-            fields: field_map(&[
-                (
-                    "slots_per_epoch",
-                    "EPOCH_SLOTS_PER_EPOCH",
-                    FieldWidth::Scalar(8),
-                ),
-                (
-                    "leader_schedule_slot_offset",
-                    "EPOCH_LEADER_SCHEDULE_SLOT_OFFSET",
-                    FieldWidth::Scalar(8),
-                ),
-                ("warmup", "EPOCH_WARMUP", FieldWidth::Scalar(1)),
-                (
-                    "first_normal_epoch",
-                    "EPOCH_FIRST_NORMAL_EPOCH",
-                    FieldWidth::Scalar(8),
-                ),
-                (
-                    "first_normal_slot",
-                    "EPOCH_FIRST_NORMAL_SLOT",
-                    FieldWidth::Scalar(8),
-                ),
-            ]),
-        },
-    );
-
-    map
+    BTreeMap::from([
+        // SPL Token Account (std.spl, 165 bytes)
+        (
+            "Token".to_string(),
+            def(
+                165,
+                "SPL_ACCT_SIZE",
+                &[
+                    ("mint", "SPL_ACCT_MINT", Bytes(32)),
+                    ("owner", "SPL_ACCT_OWNER", Bytes(32)),
+                    ("amount", "SPL_ACCT_AMOUNT", Scalar(8)),
+                    ("delegate_opt", "SPL_ACCT_DELEGATE_OPT", Scalar(4)),
+                    ("delegate", "SPL_ACCT_DELEGATE", Bytes(32)),
+                    ("state", "SPL_ACCT_STATE", Scalar(1)),
+                    ("is_native_opt", "SPL_ACCT_IS_NATIVE_OPT", Scalar(4)),
+                    ("is_native", "SPL_ACCT_IS_NATIVE", Scalar(8)),
+                    ("delegated_amount", "SPL_ACCT_DELEGATED_AMOUNT", Scalar(8)),
+                    ("close_auth_opt", "SPL_ACCT_CLOSE_AUTH_OPT", Scalar(4)),
+                    ("close_auth", "SPL_ACCT_CLOSE_AUTH", Bytes(32)),
+                ],
+            ),
+        ),
+        // SPL Token Mint (std.spl, 82 bytes)
+        (
+            "Mint".to_string(),
+            def(
+                82,
+                "SPL_MINT_SIZE",
+                &[
+                    ("auth_opt", "SPL_MINT_AUTH_OPT", Scalar(4)),
+                    ("mint_auth_opt", "SPL_MINT_AUTH_OPT", Scalar(4)),
+                    ("auth", "SPL_MINT_AUTH", Bytes(32)),
+                    ("mint_auth", "SPL_MINT_AUTH", Bytes(32)),
+                    ("supply", "SPL_MINT_SUPPLY", Scalar(8)),
+                    ("decimals", "SPL_MINT_DECIMALS", Scalar(1)),
+                    ("is_init", "SPL_MINT_IS_INIT", Scalar(1)),
+                    ("is_initialized", "SPL_MINT_IS_INIT", Scalar(1)),
+                    ("freeze_auth_opt", "SPL_MINT_FREEZE_AUTH_OPT", Scalar(4)),
+                    ("freeze_auth", "SPL_MINT_FREEZE_AUTH", Bytes(32)),
+                ],
+            ),
+        ),
+        // Clock sysvar (std.sysvar, 40 bytes)
+        (
+            "Clock".to_string(),
+            def(
+                40,
+                "CLOCK_SIZE",
+                &[
+                    ("slot", "CLOCK_SLOT", Scalar(8)),
+                    (
+                        "epoch_start_timestamp",
+                        "CLOCK_EPOCH_START_TIMESTAMP",
+                        Scalar(8),
+                    ),
+                    ("epoch", "CLOCK_EPOCH", Scalar(8)),
+                    (
+                        "leader_schedule_epoch",
+                        "CLOCK_LEADER_SCHEDULE_EPOCH",
+                        Scalar(8),
+                    ),
+                    ("unix_timestamp", "CLOCK_UNIX_TIMESTAMP", Scalar(8)),
+                ],
+            ),
+        ),
+        // Rent sysvar (std.sysvar, 24 bytes)
+        (
+            "Rent".to_string(),
+            def(
+                24,
+                "RENT_SIZE",
+                &[
+                    ("lamports_per_byte", "RENT_LAMPORTS_PER_BYTE", Scalar(8)),
+                    ("exemption_threshold", "RENT_EXEMPTION_THRESHOLD", Scalar(8)),
+                    ("burn_percent", "RENT_BURN_PERCENT", Scalar(1)),
+                ],
+            ),
+        ),
+        // EpochSchedule sysvar (std.sysvar, 40 bytes)
+        (
+            "EpochSchedule".to_string(),
+            def(
+                40,
+                "EPOCH_SCHEDULE_SIZE",
+                &[
+                    ("slots_per_epoch", "EPOCH_SLOTS_PER_EPOCH", Scalar(8)),
+                    (
+                        "leader_schedule_slot_offset",
+                        "EPOCH_LEADER_SCHEDULE_SLOT_OFFSET",
+                        Scalar(8),
+                    ),
+                    ("warmup", "EPOCH_WARMUP", Scalar(1)),
+                    ("first_normal_epoch", "EPOCH_FIRST_NORMAL_EPOCH", Scalar(8)),
+                    ("first_normal_slot", "EPOCH_FIRST_NORMAL_SLOT", Scalar(8)),
+                ],
+            ),
+        ),
+    ])
 }
 
 fn parse_type_width(t: &str, structs: &BTreeMap<String, StructDef>) -> Option<FieldWidth> {
@@ -2073,11 +1866,15 @@ fn decode_ascii_u64_lit(lit: &str, at: &str) -> Result<String, String> {
             bytes.len()
         ));
     }
-    let mut val: u64 = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        val |= (b as u64) << (i * 8);
-    }
-    Ok(format!("0x{val:x}"))
+    Ok(format!("0x{:x}", le_u64(&bytes)))
+}
+
+/// Little-endian value of at most 8 bytes.
+fn le_u64(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |val, &b| (val << 8) | u64::from(b))
 }
 
 fn split_mem_head(inner: &str) -> (&str, &str) {
@@ -2124,18 +1921,6 @@ fn parse_bindable_reg(reg_str: &str, at: &str) -> Result<u8, String> {
     }
 }
 
-fn is_use_line(trimmed: &str) -> bool {
-    trimmed
-        .strip_prefix(".use")
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-}
-
-fn strip_keyword<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
-    let rest = code.strip_prefix(kw)?;
-    rest.starts_with(char::is_whitespace)
-        .then(|| rest.trim_start())
-}
-
 /// Match a directive keyword whether followed by whitespace+args or standing bare.
 fn match_directive<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
     let rest = code.strip_prefix(kw)?;
@@ -2148,35 +1933,6 @@ fn match_directive<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
-fn is_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, c) in line.char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-        } else if c == '"' {
-            in_str = true;
-        } else if c == '#' {
-            return &line[..i];
-        }
-    }
-    line
-}
-
 struct LoweredMem {
     text: String,
     inferred_ty: Option<RegType>,
@@ -2184,30 +1940,32 @@ struct LoweredMem {
     field_info: Option<(String, FieldWidth)>,
 }
 
-impl<'a> Lowerer<'a> {
+impl LoweredMem {
+    fn untyped(text: String) -> Self {
+        Self {
+            text,
+            inferred_ty: None,
+            frame_slot: None,
+            field_info: None,
+        }
+    }
+}
+
+impl Lowerer<'_> {
     fn reorder_named_macro_args(
         &self,
         lowered_mnemonic: &str,
         display_mnemonic: &str,
         is_macro: bool,
-        raw_ops: Vec<String>,
+        raw_ops: &[&str],
         at: &str,
     ) -> Result<(Vec<String>, BTreeSet<usize>), String> {
-        let mut has_named = false;
-        for op in &raw_ops {
-            if try_split_named_arg(op.trim()).is_some() {
-                has_named = true;
-                break;
-            }
-        }
-        if !has_named {
-            return Ok((raw_ops, BTreeSet::new()));
-        }
+        let first_named = raw_ops.iter().find_map(|op| try_split_named_arg(op.trim()));
+        let Some((param, _)) = first_named else {
+            let ops = raw_ops.iter().map(|op| (*op).to_string()).collect();
+            return Ok((ops, BTreeSet::new()));
+        };
         if !is_macro {
-            let (param, _) = raw_ops
-                .iter()
-                .find_map(|op| try_split_named_arg(op.trim()))
-                .unwrap();
             return Err(format!(
                 "{at}: named argument `{param}: ...` is only supported on macro calls, not `{display_mnemonic}`"
             ));
@@ -2225,7 +1983,7 @@ impl<'a> Lowerer<'a> {
         let mut seen_named = false;
         let mut pos_idx = 0usize;
 
-        for raw_op in &raw_ops {
+        for raw_op in raw_ops {
             let op = raw_op.trim();
             if op.is_empty() {
                 continue;
@@ -2279,9 +2037,9 @@ impl<'a> Lowerer<'a> {
         let missing: Vec<&str> = mdef
             .params
             .iter()
-            .enumerate()
-            .filter(|(i, _)| slots[*i].is_none())
-            .map(|(_, p)| p.name.as_str())
+            .zip(&slots)
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(p, _)| p.name.as_str())
             .collect();
         if !missing.is_empty() {
             return Err(format!(
@@ -2290,8 +2048,7 @@ impl<'a> Lowerer<'a> {
             ));
         }
 
-        let ordered = slots.into_iter().map(Option::unwrap).collect();
-        Ok((ordered, named_positions))
+        Ok((slots.into_iter().flatten().collect(), named_positions))
     }
 
     /// Lower `pda.seeds <seeds_reg>, <stage_reg>, <tmp_reg>, <seed0>, ...`
@@ -2329,8 +2086,7 @@ impl<'a> Lowerer<'a> {
         }
 
         let reserved = [seeds_reg, stage_reg, tmp_reg];
-        let mut macro_body = String::new();
-        macro_body.push_str("  STD_PDA_BEGIN \\_seeds, \\_stage\n");
+        let mut macro_body = "  STD_PDA_BEGIN \\_seeds, \\_stage\n".to_string();
 
         let mut stage_off: u64 = 0;
         for (idx, raw_seed) in seed_ops.iter().enumerate() {
@@ -2502,15 +2258,21 @@ impl<'a> Lowerer<'a> {
             }
             return Ok((r, None));
         }
-        if let Some(binding) = self.proc_state.live_by_name.get(op) {
-            return Ok((binding.reg, None));
+        match self.alias_reg(op, at)? {
+            Some(reg) => Ok((reg, None)),
+            None => Err(format!(
+                "{at}: `pda.seeds` {role} operand `{op}` must be a register (e.g. `r1` or `{role}=r1`)"
+            )),
         }
-        if self.proc_state.dead.contains_key(op) {
-            return Err(self.proc_state.dead_error(op, at));
+    }
+
+    /// Register behind a live alias, `None` if `name` was never bound, or an
+    /// error if it was clobbered.
+    fn alias_reg(&self, name: &str, at: &str) -> Result<Option<u8>, String> {
+        if self.proc_state.dead.contains_key(name) {
+            return Err(self.proc_state.dead_error(name, at));
         }
-        Err(format!(
-            "{at}: `pda.seeds` {role} operand `{op}` must be a register (e.g. `r1` or `{role}=r1`)"
-        ))
+        Ok(self.proc_state.live_by_name.get(name).map(|b| b.reg))
     }
 
     fn parse_pda_tmp_reg(&self, op: &str, at: &str) -> Result<u8, String> {
@@ -2520,15 +2282,9 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(r);
         }
-        if let Some(binding) = self.proc_state.live_by_name.get(op) {
-            return Ok(binding.reg);
-        }
-        if self.proc_state.dead.contains_key(op) {
-            return Err(self.proc_state.dead_error(op, at));
-        }
-        Err(format!(
-            "{at}: `pda.seeds` tmp operand `{op}` must be a register (e.g. `r0`)"
-        ))
+        self.alias_reg(op, at)?.ok_or_else(|| {
+            format!("{at}: `pda.seeds` tmp operand `{op}` must be a register (e.g. `r0`)")
+        })
     }
 
     fn resolve_live_reg_or_raw(&self, tok: &str, at: &str) -> Result<u8, String> {
@@ -2538,15 +2294,8 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(r);
         }
-        if let Some(binding) = self.proc_state.live_by_name.get(tok) {
-            return Ok(binding.reg);
-        }
-        if self.proc_state.dead.contains_key(tok) {
-            return Err(self.proc_state.dead_error(tok, at));
-        }
-        Err(format!(
-            "{at}: unknown register or alias `{tok}` in `pda.seeds`"
-        ))
+        self.alias_reg(tok, at)?
+            .ok_or_else(|| format!("{at}: unknown register or alias `{tok}` in `pda.seeds`"))
     }
 }
 
@@ -2673,7 +2422,7 @@ fn check_seed_reg_not_reserved(
     seed: &str,
     at: &str,
 ) -> Result<(), String> {
-    if reg == reserved[0] || reg == reserved[1] || reg == reserved[2] {
+    if reserved.contains(&reg) {
         return Err(format!(
             "{at}: PDA seed `{seed}` reads r{reg}, which is overwritten by `pda.seeds` (seeds=r{}, stage=r{}, tmp=r{})",
             reserved[0], reserved[1], reserved[2]
@@ -2683,53 +2432,28 @@ fn check_seed_reg_not_reserved(
 }
 
 fn emit_staged_bytes(out: &mut String, base_off: u64, bytes: &[u8]) {
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let rem = bytes.len() - pos;
-        let off = base_off + (pos as u64);
-        if rem >= 8 {
-            let mut val: u64 = 0;
-            for i in 0..8 {
-                val |= (bytes[pos + i] as u64) << (i * 8);
-            }
-            out.push_str(&format!(
-                "  lddw \\_tmp, 0x{val:x}\n  stxdw [\\_stage + {off}], \\_tmp\n"
-            ));
-            pos += 8;
-        } else if rem >= 4 {
-            let mut val: u32 = 0;
-            for i in 0..4 {
-                val |= (bytes[pos + i] as u32) << (i * 8);
-            }
-            if val <= 0x7fff_ffff {
-                out.push_str(&format!("  stw [\\_stage + {off}], 0x{val:x}\n"));
-            } else {
-                out.push_str(&format!(
-                    "  lddw \\_tmp, 0x{val:x}\n  stxw [\\_stage + {off}], \\_tmp\n"
-                ));
-            }
-            pos += 4;
-        } else if rem >= 2 {
-            let val: u16 = (bytes[pos] as u16) | ((bytes[pos + 1] as u16) << 8);
-            if val <= 0x7fff {
-                out.push_str(&format!("  sth [\\_stage + {off}], 0x{val:x}\n"));
-            } else {
-                out.push_str(&format!(
-                    "  mov64 \\_tmp, 0x{val:x}\n  stxh [\\_stage + {off}], \\_tmp\n"
-                ));
-            }
-            pos += 2;
+    let mut off = base_off;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // Store width, largest value a sign-extended store immediate can hold,
+        // instruction loading a wider value, and store suffix.
+        let (width, max_imm, load, suffix) = match rest.len() {
+            8.. => (8, None, "lddw", "dw"),
+            4.. => (4, Some(0x7fff_ffff), "lddw", "w"),
+            2.. => (2, Some(0x7fff), "mov64", "h"),
+            _ => (1, Some(0x7f), "mov64", "b"),
+        };
+        let (chunk, tail) = rest.split_at(width);
+        let val = le_u64(chunk);
+        if max_imm.is_some_and(|max| val <= max) {
+            out.push_str(&format!("  st{suffix} [\\_stage + {off}], 0x{val:x}\n"));
         } else {
-            let val = bytes[pos];
-            if val <= 0x7f {
-                out.push_str(&format!("  stb [\\_stage + {off}], 0x{val:x}\n"));
-            } else {
-                out.push_str(&format!(
-                    "  mov64 \\_tmp, 0x{val:x}\n  stxb [\\_stage + {off}], \\_tmp\n"
-                ));
-            }
-            pos += 1;
+            out.push_str(&format!(
+                "  {load} \\_tmp, 0x{val:x}\n  stx{suffix} [\\_stage + {off}], \\_tmp\n"
+            ));
         }
+        off += width as u64;
+        rest = tail;
     }
 }
 

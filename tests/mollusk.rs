@@ -560,7 +560,7 @@ fn stdlib_assert_guards() {
     );
 
     // Wrong owner on system-owned account fails STD_REQUIRE_SYSTEM_OWNER
-    let mut bad_owner = accounts.clone();
+    let mut bad_owner = accounts;
     bad_owner[1].1.owner = PROGRAM_ID;
     let res = mollusk.process_instruction(&make_ix(0, 8, false, false), &bad_owner);
     assert_eq!(
@@ -987,7 +987,7 @@ fn stdlib_account_mutations() {
             ],
             data: vec![8, 1],
         },
-        &[(a_key, acct_a.clone()), (b_key, acct_b.clone())],
+        &[(a_key, acct_a.clone()), (b_key, acct_b)],
     );
     assert_eq!(
         res.program_result,
@@ -2019,11 +2019,11 @@ fn escrow_example_make_take_and_refund() {
         data: vec![2],
     };
     let refund_accounts = vec![
-        (maker, maker_after_make.clone()),
+        (maker, maker_after_make),
         (escrow, escrow_after_make.clone()),
         (mint_a, wallet(1)),
         (vault, vault_after_make.clone()),
-        (maker_ata_a, maker_ata_a_after_make.clone()),
+        (maker_ata_a, maker_ata_a_after_make),
         (tok_id, tok_acct.clone()),
     ];
 
@@ -2069,9 +2069,9 @@ fn escrow_example_make_take_and_refund() {
         (taker, wallet(5_000_000)),
         (escrow, escrow_after_make.clone()),
         (mint_a, wallet(1)),
-        (vault, vault_after_make.clone()),
+        (vault, vault_after_make),
         (taker_ata_a, spl_token_account(mint_a, taker, 0, vault_rent)),
-        (tok_id, tok_acct.clone()),
+        (tok_id, tok_acct),
     ];
     assert_eq!(
         mollusk
@@ -2082,7 +2082,7 @@ fn escrow_example_make_take_and_refund() {
 
     // Re-init of existing escrow rejected
     let mut reinit_accts = make_accounts.clone();
-    reinit_accts[1].1 = escrow_after_make.clone();
+    reinit_accts[1].1 = escrow_after_make;
     assert_eq!(
         mollusk
             .process_instruction(&make_ix, &reinit_accts)
@@ -2151,9 +2151,9 @@ fn escrow_example_make_take_and_refund() {
 
     // Substitute vault (same mint & owner=escrow, different pubkey) rejected
     let fake_vault = Pubkey::new_from_array([110u8; 32]);
-    let mut sub_vault_ix = take_ix.clone();
+    let mut sub_vault_ix = take_ix;
     sub_vault_ix.accounts[5] = AccountMeta::new(fake_vault, false);
-    let mut sub_vault_accts = take_accounts.clone();
+    let mut sub_vault_accts = take_accounts;
     sub_vault_accts[5] = (
         fake_vault,
         spl_token_account(mint_a, escrow, deposit, vault_rent),

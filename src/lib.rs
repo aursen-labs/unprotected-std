@@ -43,29 +43,13 @@ pub fn expand(
     // lowering and static safety checks see all imported macros and constants
     // while reporting errors at exact `src` line numbers.
     let imported_prelude = collect_top_level_prelude(src, load, defines)?;
-    let mut macro_table = safety::MacroTable::default();
-    for (name, &val) in defines {
-        macro_table.symbols.insert(name.clone());
-        macro_table.defines.insert(name.clone(), val);
-    }
+    let mut macro_table = safety::MacroTable::with_defines(defines);
     macro_table.ingest(&imported_prelude);
     macro_table.ingest(src);
-    let lowered = lower::lower_and_check(src, &macro_table, &find_builtin_module)?;
+    let lowered = lower::lower_and_check(src, &macro_table)?;
 
-    let mut out = String::new();
-    for (name, value) in defines {
-        out.push_str(&format!(".equ {name}, {value}\n"));
-    }
-    let mut expander = Expander {
-        load,
-        defines,
-        emitted: BTreeMap::new(),
-        requested: BTreeMap::new(),
-        visited_all: BTreeSet::new(),
-        defined_by: BTreeMap::new(),
-        active_section: ".text".to_string(),
-        out,
-    };
+    let mut expander = Expander::new(load, defines);
+    expander.emit_defines();
     let merged_source = if lowered.generated_prelude.is_empty() {
         lowered.source
     } else {
@@ -98,82 +82,60 @@ pub fn expand_with_prelude(
     load: &dyn Fn(&str) -> Result<String>,
     defines: &BTreeMap<String, i64>,
 ) -> Result<Expanded> {
-    let mut prelude = String::new();
-    for (name, value) in defines {
-        prelude.push_str(&format!(".equ {name}, {value}\n"));
-    }
-
-    let mut defined_by = BTreeMap::new();
-    for name in exports(src) {
-        defined_by.insert(name, "<input>".to_string());
-    }
     let extra: BTreeSet<String> = words(src).map(str::to_string).collect();
-
-    let mut expander = Expander {
-        load,
-        defines,
-        emitted: BTreeMap::new(),
-        requested: BTreeMap::new(),
-        visited_all: BTreeSet::new(),
-        defined_by,
-        active_section: ".text".to_string(),
-        out: prelude,
-    };
+    let mut expander = Expander::new(load, defines);
+    expander.emit_defines();
+    expander.defined_by = exports(src)
+        .into_iter()
+        .map(|name| (name, "<input>".to_string()))
+        .collect();
 
     let mut body = String::with_capacity(src.len());
-    let mut current_section = ".text".to_string();
+    let mut current_section = ".text";
     let mut has_use = false;
 
     for (idx, line) in src.lines().enumerate() {
         let trimmed = line.trim();
         if !is_use(trimmed) {
             if let Some(sec) = section_directive(trimmed) {
-                current_section = sec.to_string();
+                current_section = sec;
             }
             body.push_str(&substitute(line, defines));
             body.push('\n');
             continue;
         }
 
-        if !has_use {
-            expander.active_section = current_section.clone();
-            body.push_str(&format!(".include \"{prelude_name}\"\n"));
-            has_use = true;
-        } else {
+        if has_use {
             body.push_str("# ");
             body.push_str(line);
             body.push('\n');
+        } else {
+            expander.active_section = current_section.to_string();
+            body.push_str(&format!(".include \"{prelude_name}\"\n"));
+            has_use = true;
         }
 
         let at = format!("<input>:{}", idx + 1);
         expander.expand_use(trimmed, &at, None, &extra, true)?;
     }
 
-    let mut macro_table = safety::MacroTable::default();
-    for (name, &val) in defines {
-        macro_table.symbols.insert(name.clone());
-        macro_table.defines.insert(name.clone(), val);
-    }
+    let mut macro_table = safety::MacroTable::with_defines(defines);
     macro_table.ingest(&expander.out);
     macro_table.ingest(&body);
-    let lowered = lower::lower_and_check(&body, &macro_table, &find_builtin_module)?;
+    let lowered = lower::lower_and_check(&body, &macro_table)?;
     let mut body = lowered.source;
-    if !lowered.generated_prelude.is_empty() {
-        expander.out.push_str(&lowered.generated_prelude);
-    }
+    expander.out.push_str(&lowered.generated_prelude);
 
     if !has_use {
-        let needs_prelude = !lowered.generated_prelude.is_empty()
-            || (!defines.is_empty() && words(&body).any(|w| defines.contains_key(w)));
+        let needs_prelude =
+            !lowered.generated_prelude.is_empty() || words(&body).any(|w| defines.contains_key(w));
         if !needs_prelude {
             return Ok(Expanded {
                 source: body,
                 prelude: String::new(),
             });
         }
-        let mut with_inc = format!(".include \"{prelude_name}\"\n");
-        with_inc.push_str(&body);
-        body = with_inc;
+        body.insert_str(0, &format!(".include \"{prelude_name}\"\n"));
     }
 
     Ok(Expanded {
@@ -189,8 +151,7 @@ fn inject_after_uses(src: &str, generated: &str) -> String {
     let insert_at = lines
         .iter()
         .rposition(|l| is_use(l.trim()))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+        .map_or(0, |i| i + 1);
     let mut out = String::with_capacity(src.len() + generated.len() + 16);
     for (i, line) in lines.iter().enumerate() {
         if i == insert_at {
@@ -211,16 +172,7 @@ fn collect_top_level_prelude(
     defines: &BTreeMap<String, i64>,
 ) -> Result<String> {
     let extra: BTreeSet<String> = words(src).map(str::to_string).collect();
-    let mut expander = Expander {
-        load,
-        defines,
-        emitted: BTreeMap::new(),
-        requested: BTreeMap::new(),
-        visited_all: BTreeSet::new(),
-        defined_by: BTreeMap::new(),
-        active_section: ".text".to_string(),
-        out: String::new(),
-    };
+    let mut expander = Expander::new(load, defines);
     for (idx, line) in src.lines().enumerate() {
         let trimmed = line.trim();
         if is_use(trimmed) {
@@ -252,7 +204,8 @@ const BUILTIN_STD_MODULES: &[&str] = &[
     "std.hash",
 ];
 
-fn find_builtin_module(sym: &str) -> Option<String> {
+/// The `std.*` module defining `sym`, for "not imported" hints.
+fn find_builtin_module(sym: &str) -> Option<&'static str> {
     static INDEX: OnceLock<BTreeMap<String, &'static str>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let mut map = BTreeMap::new();
@@ -267,7 +220,7 @@ fn find_builtin_module(sym: &str) -> Option<String> {
         }
         map
     });
-    index.get(sym).map(|m| (*m).to_string())
+    index.get(sym).copied()
 }
 
 /// Module loader: the filesystem first, then the compiled-in `std/`, so a
@@ -322,7 +275,7 @@ fn read_fs_module(paths: &[PathBuf], module: &str) -> Result<Option<String>> {
         let path = dir.join(&relative);
         match fs::read_to_string(&path) {
             Ok(text) => return Ok(Some(text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
@@ -403,7 +356,26 @@ struct Expander<'a> {
     out: String,
 }
 
-impl Expander<'_> {
+impl<'a> Expander<'a> {
+    fn new(load: &'a dyn Fn(&str) -> Result<String>, defines: &'a BTreeMap<String, i64>) -> Self {
+        Self {
+            load,
+            defines,
+            emitted: BTreeMap::new(),
+            requested: BTreeMap::new(),
+            visited_all: BTreeSet::new(),
+            defined_by: BTreeMap::new(),
+            active_section: ".text".to_string(),
+            out: String::new(),
+        }
+    }
+
+    fn emit_defines(&mut self) {
+        for (name, value) in self.defines {
+            self.out.push_str(&format!(".equ {name}, {value}\n"));
+        }
+    }
+
     /// Expand one module into `out`. `want` is the set of definitions to keep,
     /// `None` for all of them. `extra` are names the importers above still
     /// need, so a pruned module prunes its own `.use`s to match.
@@ -431,24 +403,20 @@ impl Expander<'_> {
         let fresh: BTreeSet<String> = keep.difference(done).cloned().collect();
         done.extend(keep);
 
-        let new_reqs = match want {
-            Some(w) => {
-                let req = self.requested.entry(module.to_string()).or_default();
-                let diff: BTreeSet<String> = w.difference(req).cloned().collect();
-                req.extend(w.iter().cloned());
-                diff
+        match want {
+            Some(want) => {
+                let requested = self.requested.entry(module.to_string()).or_default();
+                let nothing_new = want.is_subset(requested);
+                requested.extend(want.iter().cloned());
+                if !first && fresh.is_empty() && nothing_new {
+                    return Ok(());
+                }
             }
             None => {
                 self.visited_all.insert(module.to_string());
-                BTreeSet::new()
             }
-        };
-
-        if !first && fresh.is_empty() && new_reqs.is_empty() && want.is_some() {
-            return Ok(());
         }
 
-        // Check cross-module symbol collisions before emitting.
         for name in &fresh {
             if let Some(prev) = self.defined_by.get(name)
                 && prev != module
@@ -489,7 +457,7 @@ impl Expander<'_> {
             {
                 self.out.push_str(sec);
                 self.out.push('\n');
-                self.active_section = sec.clone();
+                self.active_section.clone_from(sec);
             }
             for (n, line) in item.text.lines().enumerate() {
                 let trimmed = line.trim();
@@ -530,7 +498,7 @@ impl Expander<'_> {
         let path = module_path(child).ok_or_else(|| format!("{at}: bad module name `{child}`"))?;
         let source = (self.load)(child).map_err(|e| format!("{at}: {e}"))?;
         if let Some(names) = &imports {
-            let exported = self.exports_transitive(&source, child)?;
+            let exported = self.collect_exports(&source, &mut BTreeSet::from([child.to_string()]));
             for name in names {
                 if !exported.contains(*name) {
                     return Err(format!("{at}: `{child}` does not define `{name}` ({path})"));
@@ -566,15 +534,12 @@ impl Expander<'_> {
 
     /// Exports of `src` plus any symbols re-exported through its preamble
     /// `.use` directives (so `.use std.lib : STD_SYS_TRANSFER` works).
-    fn exports_transitive(&self, src: &str, module: &str) -> Result<BTreeSet<String>> {
-        let mut seen = BTreeSet::from([module.to_string()]);
-        self.collect_exports(src, &mut seen)
-    }
-
-    fn collect_exports(&self, src: &str, seen: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
-        let mut names = exports(src);
+    /// `seen` holds the modules already visited, to stop on import cycles.
+    fn collect_exports(&self, src: &str, seen: &mut BTreeSet<String>) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
         for item in split_items(src) {
             if !item.names.is_empty() {
+                names.extend(item.names);
                 continue;
             }
             for line in item.text.lines() {
@@ -591,13 +556,13 @@ impl Expander<'_> {
                         if seen.insert(child.to_string())
                             && let Ok(child_src) = (self.load)(child)
                         {
-                            names.extend(self.collect_exports(&child_src, seen)?);
+                            names.extend(self.collect_exports(&child_src, seen));
                         }
                     }
                 }
             }
         }
-        Ok(names)
+        names
     }
 }
 
@@ -611,6 +576,22 @@ struct Item {
     text: String,
     /// 1-based line of `text`'s first line in the source, for error messages.
     start: usize,
+}
+
+impl Item {
+    fn unnamed(text: String, start: usize) -> Self {
+        Self {
+            names: BTreeSet::new(),
+            section: None,
+            text,
+            start,
+        }
+    }
+
+    fn push_line(&mut self, line: &str) {
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
 }
 
 enum Def {
@@ -711,21 +692,20 @@ fn split_items(src: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut pending = String::new();
     let mut pending_start = 1;
+    // The macro, `.if` block, or label body being collected. Macros and `.if`
+    // blocks consume every line until they close, so past those two checks an
+    // open item is always a label.
     let mut open: Option<Item> = None;
-    let mut open_is_label = false;
-    let mut open_ended = false;
+    let mut label_ended = false;
     let mut in_macro = false;
     let mut if_depth = 0usize;
-    let mut cur_section = ".text".to_string();
+    let mut cur_section = ".text";
 
     for (n, line) in src.lines().enumerate() {
         let trimmed = line.trim();
-        let code = strip_comment(trimmed).trim();
 
         if in_macro {
-            let item = open.as_mut().expect("a macro is open");
-            item.text.push_str(line);
-            item.text.push('\n');
+            open.as_mut().expect("a macro is open").push_line(line);
             if is_endm(trimmed) {
                 items.extend(open.take());
                 in_macro = false;
@@ -735,8 +715,7 @@ fn split_items(src: &str) -> Vec<Item> {
 
         if if_depth > 0 {
             let item = open.as_mut().expect("an .if block is open");
-            item.text.push_str(line);
-            item.text.push('\n');
+            item.push_line(line);
             if let Some((name, _)) = def(trimmed) {
                 item.names.insert(name);
             }
@@ -751,90 +730,48 @@ fn split_items(src: &str) -> Vec<Item> {
             continue;
         }
 
+        if pending.is_empty() {
+            pending_start = n + 1;
+        }
+
         if is_if_start(trimmed) {
             items.extend(open.take());
-            open_is_label = false;
-            open_ended = false;
-            let start = if pending.is_empty() {
-                n + 1
-            } else {
-                pending_start
-            };
-            let mut text = std::mem::take(&mut pending);
-            text.push_str(line);
-            text.push('\n');
-            open = Some(Item {
-                names: BTreeSet::new(),
-                section: None,
-                text,
-                start,
-            });
+            let mut item = Item::unnamed(std::mem::take(&mut pending), pending_start);
+            item.push_line(line);
+            open = Some(item);
             if_depth = 1;
             continue;
         }
 
         if let Some(sec) = section_directive(trimmed) {
             items.extend(open.take());
-            open_is_label = false;
-            open_ended = false;
-            cur_section = sec.to_string();
-            if pending.is_empty() {
-                pending_start = n + 1;
-            }
-            pending.push_str(line);
-            pending.push('\n');
-            items.push(Item {
-                names: BTreeSet::new(),
-                section: None,
-                text: std::mem::take(&mut pending),
-                start: pending_start,
-            });
+            cur_section = sec;
+            let mut item = Item::unnamed(std::mem::take(&mut pending), pending_start);
+            item.push_line(line);
+            items.push(item);
             continue;
         }
 
         if is_globl(trimmed) {
             items.extend(open.take());
-            open_is_label = false;
-            open_ended = false;
-            if pending.is_empty() {
-                pending_start = n + 1;
-            }
             pending.push_str(line);
             pending.push('\n');
             continue;
         }
 
-        match def(trimmed) {
-            Some((name, Def::Label)) if open_is_label && cur_section == ".text" && !open_ended => {
-                // Internal fallthrough label belonging to the currently open
-                // `.text` function: keep it in the same item so pruning never
-                // truncates a function body.
-                let item = open.as_mut().expect("label item is open");
+        match (def(trimmed), open.as_mut()) {
+            // Internal fallthrough label belonging to the currently open
+            // `.text` function: keep it in the same item so pruning never
+            // truncates a function body.
+            (Some((name, Def::Label)), Some(item)) if cur_section == ".text" && !label_ended => {
                 item.names.insert(name);
-                item.text.push_str(line);
-                item.text.push('\n');
+                item.push_line(line);
             }
-            Some((name, kind)) => {
+            (Some((name, kind)), _) => {
                 items.extend(open.take());
-                open_is_label = false;
-                open_ended = false;
-                let start = if pending.is_empty() {
-                    n + 1
-                } else {
-                    pending_start
-                };
-                let mut text = std::mem::take(&mut pending);
-                text.push_str(line);
-                text.push('\n');
-                let mut names = BTreeSet::new();
-                names.insert(name);
-                let section = matches!(kind, Def::Label).then(|| cur_section.clone());
-                let item = Item {
-                    names,
-                    section,
-                    text,
-                    start,
-                };
+                let mut item = Item::unnamed(std::mem::take(&mut pending), pending_start);
+                item.push_line(line);
+                item.names.insert(name);
                 match kind {
                     Def::Equ => items.push(item),
                     Def::Macro => {
@@ -842,48 +779,33 @@ fn split_items(src: &str) -> Vec<Item> {
                         in_macro = true;
                     }
                     Def::Label => {
+                        item.section = Some(cur_section.to_string());
                         open = Some(item);
-                        open_is_label = true;
+                        label_ended = false;
                     }
                 }
             }
-            // Inside a label body, or a comment waiting for the definition it
-            // documents — except a `.use` or other directive, which stands
-            // alone and is never dropped.
-            None => match open.as_mut() {
-                Some(item) => {
-                    item.text.push_str(line);
-                    item.text.push('\n');
-                    if open_is_label && !code.is_empty() {
-                        open_ended = is_terminator(trimmed);
-                    }
+            (None, Some(item)) => {
+                item.push_line(line);
+                if !strip_comment(trimmed).trim().is_empty() {
+                    label_ended = is_terminator(trimmed);
                 }
-                None => {
-                    if pending.is_empty() {
-                        pending_start = n + 1;
-                    }
-                    pending.push_str(line);
-                    pending.push('\n');
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                        items.push(Item {
-                            names: BTreeSet::new(),
-                            section: None,
-                            text: std::mem::take(&mut pending),
-                            start: pending_start,
-                        });
-                    }
+            }
+            // A comment waiting for the definition it documents — except a
+            // `.use` or other directive, which stands alone and is never
+            // dropped.
+            (None, None) => {
+                pending.push_str(line);
+                pending.push('\n');
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    items.push(Item::unnamed(std::mem::take(&mut pending), pending_start));
                 }
-            },
+            }
         }
     }
     items.extend(open);
     if !pending.is_empty() {
-        items.push(Item {
-            names: BTreeSet::new(),
-            section: None,
-            text: pending,
-            start: pending_start,
-        });
+        items.push(Item::unnamed(pending, pending_start));
     }
     items
 }
@@ -949,17 +871,21 @@ fn is_use(trimmed: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
+/// Comma-separated entries, trimmed, with empty ones dropped.
+fn split_list(list: &str) -> Vec<&str> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// `.use a.b : x, y` -> `("a.b", Some(["x", "y"]))`.
 fn parse_use(trimmed: &str) -> Option<(&str, Option<Vec<&str>>)> {
     let rest = trimmed.strip_prefix(".use")?;
     let rest = rest.split('#').next()?;
     let (module, imports) = match rest.split_once(':') {
         Some((module, names)) => {
-            let names: Vec<&str> = names
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let names = split_list(names);
             if names.is_empty() {
                 return None;
             }
