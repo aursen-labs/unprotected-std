@@ -1,5 +1,5 @@
 //! Execution tests for the std layer under Mollusk: the fixture program and
-//! vault example are assembled with `charybdis build` (so `sbpf` must be on
+//! vault example are assembled with `unprotected-std build` (so `sbpf` must be on
 //! PATH — the tests self-skip otherwise) and then driven through the real
 //! runtime. This is the only place the sha256 PDA recipe, the PDA-signed
 //! CreateAccount, and the dispatch/validation macros are *executed* rather
@@ -33,19 +33,19 @@ fn build_program(tag: &str, config: &Path, source: &Path) -> Option<Vec<u8>> {
         eprintln!("skipped: sbpf not on PATH");
         return None;
     }
-    let dir = env::temp_dir().join(format!("charybdis-{tag}-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("unprotected-std-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/vault")).unwrap();
-    fs::copy(config, dir.join("charybdis.toml")).unwrap();
+    fs::copy(config, dir.join("unprotected-std.toml")).unwrap();
     fs::copy(source, dir.join("src/vault/vault.s")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let output = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "charybdis build failed:\n{}{}",
+        "unprotected-std build failed:\n{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -62,7 +62,7 @@ fn build_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "mollusk",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/vault/vault.s"),
         )
     })
@@ -73,7 +73,7 @@ fn build_vault_example() -> Option<Vec<u8>> {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vault");
     build_program(
         "vault-example",
-        &example.join("charybdis.toml"),
+        &example.join("unprotected-std.toml"),
         &example.join("vault.s"),
     )
 }
@@ -348,7 +348,7 @@ fn build_stdlib_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "stdlib",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/stdlib/stdlib.s"),
         )
     })
@@ -362,7 +362,7 @@ fn build_echo_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "echo",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/echo/echo.s"),
         )
     })
@@ -376,7 +376,7 @@ fn build_dispatch8_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "dispatch8",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/dispatch8/dispatch8.s"),
         )
     })
@@ -1526,7 +1526,7 @@ fn build_r2_entry_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "r2-entry",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/r2_entry/r2_entry.s"),
         )
     })
@@ -1772,7 +1772,7 @@ fn build_escrow_example() -> Option<&'static [u8]> {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/escrow");
         build_program(
             "escrow-example",
-            &example.join("charybdis.toml"),
+            &example.join("unprotected-std.toml"),
             &example.join("escrow.s"),
         )
     })
@@ -1786,7 +1786,7 @@ fn build_mock_token_fixture() -> Option<&'static [u8]> {
         let fixture = root.join("tests/mollusk");
         build_program(
             "mock-token",
-            &fixture.join("charybdis.toml"),
+            &fixture.join("unprotected-std.toml"),
             &fixture.join("src/mock_token/mock_token.s"),
         )
     })
@@ -2224,14 +2224,17 @@ fn compile_time_guards_and_cli_behavior() {
     }
 
     let run_build = |tag: &str, files: &[(&str, &str)]| -> std::process::Output {
-        let dir = env::temp_dir().join(format!("charybdis-guard-{tag}-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!(
+            "unprotected-std-guard-{tag}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         for (rel, body) in files {
             let p = dir.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, body).unwrap();
         }
-        let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+        let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
             .arg("build")
             .current_dir(&dir)
             .output()
@@ -2267,7 +2270,7 @@ fn compile_time_guards_and_cli_behavior() {
     );
 
     // 3. Stale deleted programs do not keep rebuilding, and sibling files copy for .include
-    let dir = env::temp_dir().join(format!("charybdis-cli-clean-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("unprotected-std-cli-clean-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/prog_a")).unwrap();
     fs::write(
@@ -2276,7 +2279,7 @@ fn compile_time_guards_and_cli_behavior() {
     )
     .unwrap();
     fs::write(dir.join("src/prog_a/helper.inc"), ".equ HELPER_OK, 0\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -2288,7 +2291,7 @@ fn compile_time_guards_and_cli_behavior() {
     );
     // Sibling file was copied into the work tree
     assert!(
-        dir.join(".charybdis")
+        dir.join(".unprotected-std")
             .join(dir.file_name().unwrap())
             .join("src/prog_a/helper.inc")
             .is_file()
@@ -2302,7 +2305,7 @@ fn compile_time_guards_and_cli_behavior() {
         ".globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n",
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -2313,16 +2316,16 @@ fn compile_time_guards_and_cli_behavior() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !dir.join(".charybdis")
+        !dir.join(".unprotected-std")
             .join(dir.file_name().unwrap())
             .join("src/prog_a")
             .exists(),
-        "deleted program must be cleared from .charybdis work tree"
+        "deleted program must be cleared from .unprotected-std work tree"
     );
 
     // Zero programs produces a clear error (not "install sbpf")
     fs::remove_dir_all(dir.join("src/prog_b")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -2335,13 +2338,16 @@ fn compile_time_guards_and_cli_behavior() {
     );
     let _ = fs::remove_dir_all(&dir);
 
-    // 4. `.use` expands into `_charybdis_prelude.inc` keeping 1-to-1 line numbers
-    let dir = env::temp_dir().join(format!("charybdis-prelude-lines-{}", std::process::id()));
+    // 4. `.use` expands into `_unprotected_std_prelude.inc` keeping 1-to-1 line numbers
+    let dir = env::temp_dir().join(format!(
+        "unprotected-std-prelude-lines-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/prog_p")).unwrap();
     let src = "# line 1\n.use std.input : ACCT_KEY\n.use std.assert : STD_REQUIRE_EQ, STD_REQUIRE_NE\n\n.globl entrypoint\nentrypoint:\n  mov64 r0, 1\n  STD_REQUIRE_EQ r0, 1, STD_ERR_INVALID_ARGUMENT\n  STD_REQUIRE_NE r0, 0, STD_ERR_INVALID_ARGUMENT\n  mov64 r0, 0\n  exit\n";
     fs::write(dir.join("src/prog_p/prog_p.s"), src).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -2352,10 +2358,10 @@ fn compile_time_guards_and_cli_behavior() {
         String::from_utf8_lossy(&out.stderr)
     );
     let work_prog = dir
-        .join(".charybdis")
+        .join(".unprotected-std")
         .join(dir.file_name().unwrap())
         .join("src/prog_p");
-    assert!(work_prog.join("_charybdis_prelude.inc").is_file());
+    assert!(work_prog.join("_unprotected_std_prelude.inc").is_file());
     let emitted = fs::read_to_string(work_prog.join("prog_p.s")).unwrap();
     assert_eq!(emitted.lines().count(), src.lines().count(), "{emitted}");
     assert_eq!(
@@ -2443,11 +2449,14 @@ entrypoint:
   exit
 "#;
 
-    let dir = env::temp_dir().join(format!("charybdis-phase3-exec-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "unprotected-std-phase3-exec-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/p3")).unwrap();
     fs::write(dir.join("src/p3/p3.s"), program_src).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_charybdis"))
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
         .arg("build")
         .current_dir(&dir)
         .output()

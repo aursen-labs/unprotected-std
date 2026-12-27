@@ -9,7 +9,7 @@
 //! reaches, transitively and across modules. `.use std.cpi` with no list emits
 //! the module whole.
 //!
-//! Config symbols (`SBPF_VERSION`, `ABI`) come from `charybdis.toml` (with
+//! Config symbols (`SBPF_VERSION`, `ABI`) come from `unprotected-std.toml` (with
 //! `SBPF_VERSION` overridden by `-a`/`--arch`) and are emitted as `.equ` and
 //! substituted into `.if`
 //! conditions, because the upstream `.if` evaluator takes number literals only.
@@ -1250,7 +1250,7 @@ mod tests {
     #[test]
     fn config_keys_become_uppercase_defines() {
         let config = parse_config(
-            "# charybdis.toml\n[program]\nsbpf_version = \"v3\"\nabi = 0\nmask = 0x10\n",
+            "# unprotected-std.toml\n[program]\nsbpf_version = \"v3\"\nabi = 0\nmask = 0x10\n",
         )
         .unwrap();
         assert_eq!(config["SBPF_VERSION"], 3);
@@ -1378,8 +1378,10 @@ mod tests {
 
     #[test]
     fn modules_surfaces_non_not_found_override_error() {
-        let dir =
-            std::env::temp_dir().join(format!("charybdis-override-err-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "unprotected-std-override-err-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("std/cpi.s")).unwrap();
         let loader = crate::modules(vec![dir.clone()]);
@@ -1394,7 +1396,7 @@ mod tests {
         let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &defines,
         )
@@ -1404,7 +1406,7 @@ mod tests {
         let out_lines: Vec<&str> = exp.source.lines().collect();
         assert_eq!(out_lines.len(), src_lines.len(), "{}", exp.source);
         assert_eq!(out_lines[0], "# header");
-        assert_eq!(out_lines[1], ".include \"_charybdis_prelude.inc\"");
+        assert_eq!(out_lines[1], ".include \"_unprotected_std_prelude.inc\"");
         assert_eq!(out_lines[2], "# .use std.assert : STD_REQUIRE_EQ");
         assert_eq!(out_lines[5], "entrypoint:");
         assert!(
@@ -1424,8 +1426,8 @@ mod tests {
     fn expand_with_prelude_skips_prelude_when_no_use_or_define_ref() {
         let src = ".if SBPF_VERSION == 3\n.globl entrypoint\nentrypoint:\n  mov64 r0, 0\n  exit\n.endif\n";
         let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
-        let exp =
-            expand_with_prelude(src, "_charybdis_prelude.inc", &modules(&[]), &defines).unwrap();
+        let exp = expand_with_prelude(src, "_unprotected_std_prelude.inc", &modules(&[]), &defines)
+            .unwrap();
         assert!(exp.prelude.is_empty(), "{}", exp.prelude);
         assert_eq!(exp.source.lines().count(), src.lines().count());
         assert!(exp.source.contains(".if 3 == 3"), "{}", exp.source);
@@ -1435,8 +1437,8 @@ mod tests {
     fn expand_with_prelude_emits_prelude_for_bare_define_ref() {
         let src = ".globl entrypoint\nentrypoint:\n  mov64 r0, SBPF_VERSION\n  exit\n";
         let defines = BTreeMap::from([("SBPF_VERSION".to_string(), 3)]);
-        let exp =
-            expand_with_prelude(src, "_charybdis_prelude.inc", &modules(&[]), &defines).unwrap();
+        let exp = expand_with_prelude(src, "_unprotected_std_prelude.inc", &modules(&[]), &defines)
+            .unwrap();
         assert!(
             exp.prelude.contains(".equ SBPF_VERSION, 3"),
             "{}",
@@ -1444,7 +1446,7 @@ mod tests {
         );
         assert!(
             exp.source
-                .starts_with(".include \"_charybdis_prelude.inc\"\n")
+                .starts_with(".include \"_unprotected_std_prelude.inc\"\n")
         );
     }
 
@@ -1453,7 +1455,7 @@ mod tests {
         let src = ".use std.input : ACCT_KEY\n.equ ACCT_KEY, 0\n";
         let err = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1490,7 +1492,7 @@ mod tests {
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1528,7 +1530,7 @@ mod tests {
 ";
         let err = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1545,7 +1547,7 @@ mod tests {
 ";
         let err = expand_with_prelude(
             bad_err,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1564,7 +1566,7 @@ mod tests {
 ";
         let err = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1622,7 +1624,7 @@ mod tests {
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1695,7 +1697,7 @@ mod tests {
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1839,7 +1841,7 @@ mod tests {
 ";
         let exp = expand_with_prelude(
             good,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1915,7 +1917,7 @@ done:
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -2020,7 +2022,7 @@ entrypoint:
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -2038,7 +2040,7 @@ entrypoint:
         ] {
             let exp = expand_with_prelude(
                 src,
-                "_charybdis_prelude.inc",
+                "_unprotected_std_prelude.inc",
                 &crate::modules(vec![]),
                 &BTreeMap::new(),
             )
@@ -2517,7 +2519,7 @@ skip_\\@:
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -2669,16 +2671,19 @@ ix_a:
 ";
         let exp = expand_with_prelude(
             src,
-            "_charybdis_prelude.inc",
+            "_unprotected_std_prelude.inc",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
         .unwrap();
         assert_eq!(exp.source.lines().count(), src.lines().count());
-        assert!(exp.source.contains("__charybdis_pda_seeds_0 r1, r2, r0"));
+        assert!(
+            exp.source
+                .contains("__unprotected_std_pda_seeds_0 r1, r2, r0")
+        );
         assert!(
             exp.prelude
-                .contains(".macro __charybdis_pda_seeds_0 _seeds, _stage, _tmp")
+                .contains(".macro __unprotected_std_pda_seeds_0 _seeds, _stage, _tmp")
         );
         // 25-byte string -> 3x8-byte lddw/stxdw + 1-byte stb, zero .rodata
         assert!(
@@ -2713,15 +2718,15 @@ ix_a:
         );
         let generated = exp
             .prelude
-            .split(".macro __charybdis_pda_seeds_0")
+            .split(".macro __unprotected_std_pda_seeds_0")
             .nth(1)
             .unwrap();
         assert!(!generated.contains(".rodata"), "{generated}");
 
         // Flat expand() also injects the generated helper macro cleanly
         let flat = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
-        assert!(flat.contains(".macro __charybdis_pda_seeds_0"));
-        assert!(flat.contains("__charybdis_pda_seeds_0 r1, r2, r0"));
+        assert!(flat.contains(".macro __unprotected_std_pda_seeds_0"));
+        assert!(flat.contains("__unprotected_std_pda_seeds_0 r1, r2, r0"));
 
         // Error: string > 32 bytes
         let too_long = "\

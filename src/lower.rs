@@ -2219,7 +2219,7 @@ impl Lowerer<'_> {
             ));
         }
 
-        let macro_name = format!("__charybdis_pda_seeds_{}", self.pda_seeds_counter);
+        let macro_name = format!("__unprotected_std_pda_seeds_{}", self.pda_seeds_counter);
         self.pda_seeds_counter += 1;
         self.generated_prelude.push_str(&format!(
             ".macro {macro_name} _seeds, _stage, _tmp\n{macro_body}.endm\n"

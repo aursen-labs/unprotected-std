@@ -1,32 +1,32 @@
-//! `charybdis` — `sbpf`'s CLI with `.use` expansion in front of it.
+//! `unprotected-std` — `sbpf`'s CLI with `.use` expansion in front of it.
 //!
 //! Arguments are forwarded to `sbpf` verbatim, so every subcommand and flag is
 //! whatever the installed `sbpf` accepts. The commands that assemble (`build`,
 //! `test`, `e2e`) first expand `src/<name>/<name>.s` into
-//! `.charybdis/<project>/src/<name>/<name>.s` and run the assembler from there.
+//! `.unprotected-std/<project>/src/<name>/<name>.s` and run the assembler from there.
 //!
 //! ponytail: a wrapper process, not a fork of the toolchain — `sbpf` stays the
 //! only thing that knows how to assemble, deploy and test.
 
 use {
-    charybdis::{Result, expand_with_prelude, modules, parse_config, parse_value},
     std::{
         collections::BTreeMap,
         env, fs,
         path::{Path, PathBuf},
         process::{Command, ExitCode},
     },
+    unprotected_std::{Result, expand_with_prelude, modules, parse_config, parse_value},
 };
 
 /// Where expanded sources go. Mirrors the project's `src/` layout, because
 /// that is the layout `sbpf build` walks.
-const WORK: &str = ".charybdis";
+const WORK: &str = ".unprotected-std";
 
 /// Generated per-program prelude containing config defines and expanded `.use`
 /// modules. Using `.inc` keeps `sbpf build` from treating it as a program.
-const PRELUDE: &str = "_charybdis_prelude.inc";
+const PRELUDE: &str = "_unprotected_std_prelude.inc";
 
-/// Applied when `charybdis.toml` is silent.
+/// Applied when `unprotected-std.toml` is silent.
 const DEFAULTS: [(&str, i64); 2] = [("SBPF_VERSION", 3), ("ABI", 1)];
 
 fn main() -> ExitCode {
@@ -71,7 +71,7 @@ fn build(args: &[String]) -> Result<bool> {
     }
 
     // `sbpf build` names the keypair after its cwd, so the work tree carries
-    // the project's own directory name: `.charybdis/<project>/src/...`.
+    // the project's own directory name: `.unprotected-std/<project>/src/...`.
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let project = cwd.file_name().unwrap_or("program".as_ref());
     let work = Path::new(WORK).join(project);
@@ -85,7 +85,7 @@ fn build(args: &[String]) -> Result<bool> {
 
     let entries = fs::read_dir("src").map_err(|e| {
         format!(
-            "src: {e}. Run this from the root of an sbpf project, or create one with `charybdis \
+            "src: {e}. Run this from the root of an sbpf project, or create one with `unprotected-std \
              init`."
         )
     })?;
@@ -192,14 +192,14 @@ fn extract_arch(args: &[String]) -> Result<Option<i64>> {
     Ok(None)
 }
 
-/// `charybdis.toml` beside the project root. Absent is fine — the defaults are
+/// `unprotected-std.toml` beside the project root. Absent is fine — the defaults are
 /// the answer then.
 fn config() -> Result<BTreeMap<String, i64>> {
     let mut defines: BTreeMap<String, i64> = DEFAULTS
         .iter()
         .map(|(name, value)| (name.to_string(), *value))
         .collect();
-    let path = Path::new("charybdis.toml");
+    let path = Path::new("unprotected-std.toml");
     if path.is_file() {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         defines.extend(parse_config(&text).map_err(|e| format!("{}: {e}", path.display()))?);
@@ -208,7 +208,7 @@ fn config() -> Result<BTreeMap<String, i64>> {
 }
 
 /// `sbpf build` runs with the work tree as its cwd, so its deploy directory has
-/// to be absolute or the `.so` and the keypair land inside `.charybdis`.
+/// to be absolute or the `.so` and the keypair land inside `.unprotected-std`.
 fn absolute_deploy_dir(args: &mut Vec<String>) -> Result<()> {
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let absolute = |dir: &str| cwd.join(dir).display().to_string();
