@@ -2,9 +2,6 @@
     <code>unprotected-std</code>
 </h1>
 <p align="center">
-    <img src="./assets/logo.jpg" alt="unprotected-std logo" width="400">
-</p>
-<p align="center">
     The standard library for sBPF assembly
 </p>
 
