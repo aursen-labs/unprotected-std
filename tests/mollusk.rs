@@ -956,6 +956,16 @@ fn stdlib_math_checked_and_mul_div() {
             0x0105_dd9a_61e5,
             280,
         ),
+        // s=15: without the 8-bit normalization step the quotient still comes
+        // out right, but its digit estimates take ~1,000 correction rounds.
+        (
+            "mul_div p4 (s=15)",
+            9,
+            0x1997_7a0b_be2c_5978,
+            0x000a_052c_0134_6779,
+            0x0001_006f_1fff_770f,
+            275,
+        ),
         ("mul_div_ceil p1 (32-bit)", 10, 1_000, 333, 10_000, 155),
         ("mul_div_ceil p2 (hi==0)", 10, 1u64 << 33, 1_000_000, 7, 178),
         ("mul_div_ceil p3 (d<2^32)", 10, u64::MAX, 9_999, 10_000, 192),
@@ -974,6 +984,14 @@ fn stdlib_math_checked_and_mul_div() {
             0x0105_dd9a_61df,
             0x0105_dd9a_61e5,
             285,
+        ),
+        (
+            "mul_div_ceil p4 (s=15)",
+            10,
+            0x1997_7a0b_be2c_5978,
+            0x000a_052c_0134_6779,
+            0x0001_006f_1fff_770f,
+            280,
         ),
     ] {
         let res = run(op, a, b, d);
