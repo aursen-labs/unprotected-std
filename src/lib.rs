@@ -2531,11 +2531,11 @@ skip_\\@:
         }
     }
 
-    /// Exhaustive zero-abstraction verification of the exact R1 Knuth Algorithm D
-    /// division loop (no `q >= B` guard + `r1 = 1` ceil shortcut) and carry-folded
-    /// widening multiply over ALL 6-bit operands (radix B = 2^3 = 8, 129,024 wide
-    /// triples) — runs on every `cargo test` alongside the full 64-bit Kani proofs
-    /// in `src/kani_proofs.rs`.
+    /// Exhaustive small-radix (radix B = 2^3 = 8) Rust-model verification of the
+    /// R1 Knuth Algorithm D division loop (no `q >= B` guard + `r1 = 1` ceil
+    /// shortcut) and carry-folded widening multiply over ALL 6-bit operands
+    /// (127,232 wide triples) — runs on every `cargo test` alongside the full
+    /// 64-bit Kani proofs in `src/kani_proofs.rs`.
     #[test]
     fn exhaustive_small_radix_knuth_div_and_widening_mul() {
         const HALF: u32 = 3;

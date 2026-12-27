@@ -1104,6 +1104,26 @@ fn stdlib_sysvars_and_rent_min_balance() {
     );
     assert_eq!(res.program_result, ProgramResult::Success);
     assert_eq!(read_u64_le(&res.return_data, 16), 0);
+
+    // Zero lamports_per_byte with an invalid threshold (NaN) must still fail.
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = f64::NAN.to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
 }
 
 #[test]
