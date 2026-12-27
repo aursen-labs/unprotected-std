@@ -5,25 +5,30 @@
 
 .use std.lib
 
+.accounts DepositAccts
+  owner
+  vault
+  system_program
+.end
+
 .globl entrypoint
 entrypoint:
   DISPATCH ix_deposit
 
-ix_deposit:
-  # DISPATCH leaves r3 -> SIMD-0449 account table, r2 -> instruction data.
+.proc ix_deposit, DepositAccts
+  # DISPATCH leaves accts (r3) -> SIMD-0449 account table, r2 -> instruction data.
   # data = [0, lamports:u64] (9 bytes).
-  STD_REQUIRE_NUM_ACCOUNTS r1, 3, STD_ERR_NOT_ENOUGH_ACCOUNT_KEYS
-  STD_REQUIRE_IX_DATA_LEN r2, 9, STD_ERR_INVALID_INSTRUCTION_DATA
+  require.num_accounts r1, DepositAccts.len, err.not_enough_account_keys
+  require.ix_data_len r2, 9, err.invalid_instruction_data
 
-  # r6 -> owner, r7 -> vault, r8 -> system program
-  STD_ACCTS_LOAD r3, r6, r7, r8
+  acct.load accts, owner=r6, vault=r7, system_program=r8
 
-  STD_REQUIRE_SIGNER r6, STD_ERR_MISSING_REQUIRED_SIGNATURES
-  STD_REQUIRE_WRITABLE r7, STD_ERR_INVALID_ARGUMENT
-  STD_REQUIRE_SYSTEM_PROGRAM r8, STD_ERR_INCORRECT_PROGRAM_ID, r4
+  require.signer owner, err.missing_required_signatures
+  require.writable vault, err.invalid_argument
+  require.system_program system_program, err.incorrect_program_id, r4
 
-  ldxdw r9, [r2 + 1]
-  STD_SYS_TRANSFER r6, r7, r8, r9
+  ldxdw amount=r9, [r2 + 1]
+  sys.transfer owner, vault, system_program, amount
 
   mov64 r0, 0
   exit

@@ -37,7 +37,75 @@ the binary, so nothing is vendored and a local file still wins. Expanded
 hard-errors upstream with `DuplicateMacroDef` — and recursively. The output is a
 flat `.s`.
 
-Everything else is sbpf's own syntax, untouched — `.use` is the only addition.
+Existing raw `.s` files remain fully valid. On top of raw sBPF assembly,
+`charybdis` also provides an optional 1-to-1 naming layer and static register
+safety pass (zero hidden runtime instructions, zero CU overhead, 1 source line
+-> 1 lowered line).
+
+## Naming Layer & Static Register Safety
+
+All directives below are purely compile-time — every source line lowers to
+exactly one output line so `sbpf` diagnostics keep pointing at your original
+lines, and registers stay 100% explicit.
+
+### Dotted namespaces & string immediates
+
+Standard-library macros and error codes can be written with dotted namespaces
+and validated by the front end before assembly:
+
+- `require.signer` -> `STD_REQUIRE_SIGNER`
+- `err.invalid_argument` -> `STD_ERR_INVALID_ARGUMENT`
+- `sys.*`, `spl.*`, `ata.*`, `pda.*`, `sysvar.*`, `acct.*`, `cpi.*`, `std.*`, `mem.*`, `math.*`, `log.*`, `hash.*`, `id.*`
+
+Short ASCII string literals up to 8 bytes lower to little-endian `u64`
+immediates (e.g. `"escrow"` -> `0x776f72637365`; longer strings are a compile
+error, while `.ascii` and `DEF_STR` stay untouched).
+
+### Declarative layouts (`.struct`, `.accounts`, `.frame`)
+
+```asm
+.struct Escrow
+  disc:    u8
+  seed:    u64
+  maker:   pubkey
+  vault:   pubkey
+  receive: u64
+  bump:    u8
+.end
+
+.accounts MakeAccts
+  maker
+  escrow Escrow          # optional account data struct (builtin: Token, Mint, Clock, Rent)
+  vault Token
+.end
+```
+
+- `.struct Name ... .end` (`u8`, `u16`, `u32`, `u64`, `pubkey`, `[u8; N]`) emits packed `.equ` offsets and `Name.size`.
+- `.accounts Name ... .end` emits `index * 8` offsets (`Name.acct`) and `Name.len`. It never emits hidden runtime checks.
+- `.frame ... .end` inside a `.proc` emits `STD_STACK_RESET` plus per-proc `STD_STACK_ALLOC` slots, accessed via `[sp.<slot>]`.
+
+### Procedures, register aliases & static clobber checks
+
+```asm
+.proc ix_make, MakeAccts          # lowers to `ix_make:`, binds `accts = r3 : MakeAccts`
+  .frame
+    accts: MakeAccts
+  .end
+  stxdw [sp.accts], accts
+  acct.load accts, maker=r6, escrow=r7
+  ldxdw vault=r8, [accts.vault]   # inline rebind kills prior alias on r8, inherits Token type
+  ldxdw r0, [escrow.lamports]     # -> [r7 + ACCT_LAMPORTS]
+  ldxdw r0, [escrow.data.seed]    # -> [r7 + ACCT_DATA + Escrow__seed]
+  require.mem_eq32 escrow.data.maker, maker.key, err.illegal_owner, r4
+  sys.transfer maker, escrow, r9, r0   # CPI clobbers r0-r5 -> kills `accts`
+  ldxdw accts=r4, [sp.accts]      # omitting this is a compile error on next `accts` use
+```
+
+- **`.proc <label> [, <AccountsType>]`** opens a procedure scope (and pre-binds `accts` to `r3` when an accounts layout is given).
+- **`.let name = rN [: Type]`** and inline **`name=rN`** bind explicit registers and kill any prior alias on `rN`.
+- **Derived clobber analysis** scans actual `.macro` bodies (ignoring fail-only `exit` paths such as `STD_FAIL`) and errors if a named alias is read after a raw write to its register or after a macro/`call` that clobbers it.
+- **Control-flow joins:** use `.live <name>` (or `.rebind <name> = rN`) at join labels where linear source order would otherwise report a clobber from another branch (emits a comment only, zero CU).
+- **Macro-argument aliasing lint** symbolically traces macro bodies to catch hazardous register overlaps (e.g. passing `r0` as `\tmp` to `STD_REQUIRE_MEM_EQ32` or overlapping scratch/source registers) while allowing safe patterns such as `STD_CHECKED_MUL r6, r6, err, r1`.
 
 ## Config
 
