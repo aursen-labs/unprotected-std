@@ -358,7 +358,7 @@ impl StepTracker<'_> {
                 for b in (a + 1)..insn.reads.len() {
                     let ra = &insn.reads[a];
                     let rb = &insn.reads[b];
-                    if ra.reg() == rb.reg() && ra != rb {
+                    if ra.reg() == rb.reg() && ra != rb && ra.reg() < 10 {
                         let r = ra.reg();
                         let reg_val = &state.regs[r as usize];
                         // If at least one operand is hardcoded/scratch OR the register
@@ -470,6 +470,12 @@ impl StepTracker<'_> {
             _ => {
                 if let Some(write) = &insn.write {
                     let r = write.reg();
+                    if r == 10 {
+                        return Err(format!(
+                            "{at}: macro `{display_name}` writes to read-only frame pointer r10 via {}",
+                            write.describe()
+                        ));
+                    }
                     if r < 10 {
                         // Hazard 2b: overwriting an unread value produced by a DIFFERENT
                         // origin inside this macro (e.g. `ldxdw r0, ...; ldxdw \tmp, ...`
@@ -681,14 +687,16 @@ enum BoundArg {
     Vararg(Vec<(String, Option<Origin>)>),
 }
 
-/// Provenance of a root-call argument: `r0`..`r9` belong to the caller's
-/// parameter, everything else (including `r10`) is not tracked.
+/// Provenance of a root-call argument: `r0`..`r9` are tracked for aliasing,
+/// and `r10` is tracked solely to catch illegal writes to the frame pointer.
 fn param_origin(arg: &str, idx: usize, name: &str) -> Option<Origin> {
-    parse_reg(arg).filter(|r| *r < 10).map(|reg| Origin::Param {
-        idx,
-        name: name.to_string(),
-        reg,
-    })
+    parse_reg(arg)
+        .filter(|r| *r <= 10)
+        .map(|reg| Origin::Param {
+            idx,
+            name: name.to_string(),
+            reg,
+        })
 }
 
 /// Provenance of a register spelled out in a macro body.

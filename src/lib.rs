@@ -1168,8 +1168,7 @@ mod tests {
         assert!(!out.contains(".macro STD_DIV128_64_WIDE_R0R1"), "{out}");
 
         let out = expand(
-            ".use std.math : STD_MUL_DIV
-",
+            ".use std.math : STD_MUL_DIV\n",
             &crate::modules(vec![]),
             &BTreeMap::new(),
         )
@@ -1989,6 +1988,8 @@ done:
             ("STD_SPL_TRANSFER r3, r7, r8, r9, r5, 0, 0", "r3"),
             // \tbl clobbered before final load in STD_ACCTS_LOAD
             ("STD_ACCTS_LOAD r3, r3, r6", "r3"),
+            // writing to read-only frame pointer r10
+            ("STD_WIDENING_MUL r10, r7, r6, r7", "r10"),
         ];
 
         for (call_line, expected_reg) in cases_err {

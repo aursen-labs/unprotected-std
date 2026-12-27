@@ -847,6 +847,10 @@ fn stdlib_math_checked_and_mul_div() {
         (u64::MAX, 1u64 << 32, (1u64 << 32) + 1),
         (u64::MAX, (1u64 << 32) - 1, 1u64 << 32),
         (0x0000_ffff_ffff_0000, 0x0000_ffff_ffff_0000, 0x1_0000_0000),
+        // Digit 2: q0 starts at 2^32 + 1 and corrections reach rhat >= 2^32
+        (1u64 << 32, 0x8000_0000_ffff_fffe, 0x8000_0000_ffff_ffff),
+        // Worst-case wide path: 4 clz steps + 2 corrections in both digits
+        (0xc7d3_2fbc_ec49_6f67, 0x0105_dd9a_61df, 0x0105_dd9a_61e5),
     ];
     for (a, b, d) in corner_cases {
         let want = ((a as u128 * b as u128) / d as u128) as u64;
@@ -921,43 +925,62 @@ fn stdlib_math_checked_and_mul_div() {
     fail(10, 10, 20, 0);
     fail(10, 1u64 << 48, 1u64 << 48, 1u64 << 32);
 
-    // Verify Knuth Algorithm D keeps wide 128/64 MUL_DIV well below the old
-    // ~950-1015 CU restoring binary division loop (including ~137 CU fixture overhead).
-    for (op, a, b, d, max_cu) in [
+    // Verify CU budgets across all four paths of MUL_DIV / MUL_DIV_CEIL plus
+    // WIDENING_MUL (totals include ~137 CU fixture dispatch + return_data overhead).
+    for (label, op, a, b, d, max_cu) in [
+        ("wmul", 8u8, u64::MAX, u64::MAX, 0u64, 165u64),
+        ("mul_div p1 (32-bit)", 9, 1_000, 333, 10_000, 155),
+        ("mul_div p2 (hi==0)", 9, 1u64 << 33, 1_000_000, 7, 175),
+        ("mul_div p3 (d<2^32)", 9, u64::MAX, 9_999, 10_000, 190),
         (
-            9u8,
+            "mul_div p4 (s=0)",
+            9,
             0xffff_ffff_ffff_fffe,
             0x8000_0000_0000_0001,
             0x8000_0000_0000_0003,
-            260u64,
+            220,
         ),
         (
-            9u8,
+            "mul_div p4 (s=24)",
+            9,
             u64::MAX - 7,
             1_000_000_000_000,
             1_000_000_000_001,
-            280u64,
+            245,
         ),
         (
-            9u8,
-            u64::MAX,
-            0x8000_0000_ffff_fffe,
-            0x8000_0000_ffff_ffff,
-            280u64,
+            "mul_div p4 (worst)",
+            9,
+            0xc7d3_2fbc_ec49_6f67,
+            0x0105_dd9a_61df,
+            0x0105_dd9a_61e5,
+            295,
+        ),
+        ("mul_div_ceil p1 (32-bit)", 10, 1_000, 333, 10_000, 160),
+        ("mul_div_ceil p2 (hi==0)", 10, 1u64 << 33, 1_000_000, 7, 180),
+        ("mul_div_ceil p3 (d<2^32)", 10, u64::MAX, 9_999, 10_000, 195),
+        (
+            "mul_div_ceil p4 (s=0)",
+            10,
+            0xffff_ffff_ffff_fffe,
+            0x8000_0000_0000_0001,
+            0x8000_0000_0000_0003,
+            225,
         ),
         (
-            10u8,
-            u64::MAX - 7,
-            1_000_000_000_000,
-            1_000_000_000_001,
-            290u64,
+            "mul_div_ceil p4 (worst)",
+            10,
+            0xc7d3_2fbc_ec49_6f67,
+            0x0105_dd9a_61df,
+            0x0105_dd9a_61e5,
+            300,
         ),
     ] {
         let res = run(op, a, b, d);
-        assert_eq!(res.program_result, ProgramResult::Success);
+        assert_eq!(res.program_result, ProgramResult::Success, "{label}");
         assert!(
             res.compute_units_consumed <= max_cu,
-            "op {op} ({a:#x}, {b:#x}, {d:#x}) consumed {} CU, expected <= {max_cu}",
+            "{label} ({a:#x}, {b:#x}, {d:#x}) consumed {} CU, expected <= {max_cu}",
             res.compute_units_consumed
         );
     }
@@ -991,12 +1014,22 @@ fn stdlib_sysvars_and_rent_min_balance() {
     mollusk.sysvars.clock.unix_timestamp = 1_700_000_000;
     mollusk.sysvars.last_restart_slot.last_restart_slot = 99_999;
 
-    for threshold in [1.0_f64, 2.0_f64, 1.5_f64, 2.25_f64] {
+    // Include a threshold with nonzero low mantissa limb (0x3ff8_0000_ffff_ffff),
+    // a small threshold hitting right-shift >= 64 (1/4096), and space = 1_000_000
+    // (base > 2^32) so every partial product in the 128-bit rent multiply is nonzero.
+    for threshold in [
+        1.0_f64,
+        2.0_f64,
+        1.5_f64,
+        2.25_f64,
+        f64::from_bits(0x3ff8_0000_ffff_ffff),
+        1.0_f64 / 4096.0,
+    ] {
         #[allow(deprecated)]
         {
             mollusk.sysvars.rent.exemption_threshold = threshold.to_le_bytes();
         }
-        for space in [0u64, 41, 165, 10_000] {
+        for space in [0u64, 41, 165, 10_000, 1_000_000] {
             let mut data = vec![6u8];
             data.extend_from_slice(&space.to_le_bytes());
             let res = mollusk.process_instruction(
@@ -1031,6 +1064,26 @@ fn stdlib_sysvars_and_rent_min_balance() {
             assert_eq!(read_u64_le(&res.return_data, 40), 99_999);
         }
     }
+
+    // Overflowing rent threshold (2^64) must fail with ArithmeticOverflow.
+    #[allow(deprecated)]
+    {
+        mollusk.sysvars.rent.exemption_threshold = 2.0_f64.powi(64).to_le_bytes();
+    }
+    let mut data = vec![6u8];
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let res = mollusk.process_instruction(
+        &Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![],
+            data,
+        },
+        &[],
+    );
+    assert_eq!(
+        res.program_result,
+        ProgramResult::Failure(ProgramError::ArithmeticOverflow)
+    );
 }
 
 #[test]

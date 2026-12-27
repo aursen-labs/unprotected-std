@@ -96,43 +96,38 @@ std_ceil_div_done_\@:
 .endm
 
 # Internal helper: (r1:r2) = \a * \b (full 128-bit unsigned product via four
-# 32-bit partial products + native mul64 for the low half). Uses mov32
-# zero-extension for low halves and preserves r3 so callers can keep denom
-# across the multiply. \a and \b must live outside r0-r5. Clobbers r0, r1, r2,
-# r4, r5.
+# 32-bit partial products with folded carries + native mul64 for the low half).
+# Uses mov32 zero-extension for low halves and preserves r3 so callers can keep
+# denom across the multiply. \a and \b must live outside r0, r1, r2, r4, r5
+# (r3 is preserved and allowed). Clobbers r0, r1, r2, r4, r5.
 .macro STD_WIDENING_MUL_R1R2 a, b
   mov32 r4, \a
   mov32 r5, \b
   mov64 r2, r4
   mul64 r2, r5
-  mov64 r0, \b
-  rsh64 r0, 32
-  mul64 r4, r0
+  rsh64 r2, 32
   mov64 r1, \a
   rsh64 r1, 32
   mul64 r5, r1
+  add64 r5, r2
+  mov64 r0, \b
+  rsh64 r0, 32
+  mul64 r4, r0
   mul64 r1, r0
-
-  rsh64 r2, 32
-  mov32 r0, r4
-  add64 r2, r0
   mov32 r0, r5
-  add64 r2, r0
-
-  rsh64 r4, 32
-  add64 r1, r4
+  add64 r4, r0
   rsh64 r5, 32
   add64 r1, r5
-  rsh64 r2, 32
-  add64 r1, r2
-
+  rsh64 r4, 32
+  add64 r1, r4
   mov64 r2, \a
   mul64 r2, \b
 .endm
 
 # Full 64x64 -> 128-bit unsigned product: (\hi:\lo) = \a * \b.
-# \a and \b must live outside r0-r5; \hi and \lo must be distinct registers
-# (and \hi != r2 if \lo is moved second). Clobbers r0, r1, r2, r4, r5.
+# \a and \b must live outside r0, r1, r2, r4, r5 (r3 is preserved and allowed);
+# \hi and \lo must be distinct registers in r0-r9 (and \hi != r2 if \lo is
+# moved second). Clobbers r0, r1, r2, r4, r5.
 .macro STD_WIDENING_MUL hi, lo, a, b
   STD_WIDENING_MUL_R1R2 \a, \b
   mov64 \hi, r1
@@ -156,28 +151,25 @@ std_ceil_div_done_\@:
 
   # Binary-search clz64(r3) over the upper 32 bits (r3 >= 2^32 and bit 63 == 0,
   # so 1 <= s <= 31). Shifts r3 left in-place into normalized v.
+  # lddw + jge costs 2 CU (same 24B size as mov64 + rsh64 + jne = 3 CU).
   mov64 r4, 0
-  mov64 r0, r3
-  rsh64 r0, 48
-  jne r0, 0, std_divw_clz16_\@
+  lddw r0, 0x0001000000000000
+  jge r3, r0, std_divw_clz16_\@
   add64 r4, 16
   lsh64 r3, 16
 std_divw_clz16_\@:
-  mov64 r0, r3
-  rsh64 r0, 56
-  jne r0, 0, std_divw_clz8_\@
+  lddw r0, 0x0100000000000000
+  jge r3, r0, std_divw_clz8_\@
   add64 r4, 8
   lsh64 r3, 8
 std_divw_clz8_\@:
-  mov64 r0, r3
-  rsh64 r0, 60
-  jne r0, 0, std_divw_clz4_\@
+  lddw r0, 0x1000000000000000
+  jge r3, r0, std_divw_clz4_\@
   add64 r4, 4
   lsh64 r3, 4
 std_divw_clz4_\@:
-  mov64 r0, r3
-  rsh64 r0, 62
-  jne r0, 0, std_divw_clz2_\@
+  lddw r0, 0x4000000000000000
+  jge r3, r0, std_divw_clz2_\@
   add64 r4, 2
   lsh64 r3, 2
 std_divw_clz2_\@:
@@ -205,9 +197,8 @@ std_divw_norm_\@:
   div64 r4, r0
   mov64 r5, r1
   mod64 r5, r0
-  mov64 r1, r4
-  rsh64 r1, 32
-  jne r1, 0, std_divw_q1_dec_\@
+  lddw r1, 0x100000000
+  jge r4, r1, std_divw_q1_dec_\@
 std_divw_q1_chk_\@:
   mov64 r1, r5
   lsh64 r1, 32
@@ -222,12 +213,9 @@ std_divw_q1_dec_\@:
   mov64 r0, r3
   rsh64 r0, 32
   add64 r5, r0
-  mov64 r1, r4
-  rsh64 r1, 32
-  jne r1, 0, std_divw_q1_dec_\@
-  mov64 r1, r5
-  rsh64 r1, 32
-  jeq r1, 0, std_divw_q1_chk_\@
+  lddw r1, 0x100000000
+  jge r4, r1, std_divw_q1_dec_\@
+  jlt r5, r1, std_divw_q1_chk_\@
   mov64 r1, r5
   lsh64 r1, 32
   mov64 r0, r2
@@ -250,9 +238,8 @@ std_divw_q1_done_\@:
   div64 r4, r0
   mov64 r5, r1
   mod64 r5, r0
-  mov64 r1, r4
-  rsh64 r1, 32
-  jne r1, 0, std_divw_q0_dec_\@
+  lddw r1, 0x100000000
+  jge r4, r1, std_divw_q0_dec_\@
 std_divw_q0_chk_\@:
   mov64 r1, r5
   lsh64 r1, 32
@@ -266,33 +253,32 @@ std_divw_q0_dec_\@:
   mov64 r0, r3
   rsh64 r0, 32
   add64 r5, r0
-  mov64 r1, r4
-  rsh64 r1, 32
-  jne r1, 0, std_divw_q0_dec_\@
-  mov64 r1, r5
-  rsh64 r1, 32
-  jeq r1, 0, std_divw_q0_chk_\@
+  lddw r1, 0x100000000
+  jge r4, r1, std_divw_q0_dec_\@
+  jlt r5, r1, std_divw_q0_chk_\@
   # rhat >= 2^32 and q0 < 2^32 => r_norm >= 2^64 - (2^32 - 1)^2 > 0.
   mov64 r1, 1
   ja std_divw_q0_done_\@
 std_divw_q0_sub_\@:
   sub64 r1, r0
 std_divw_q0_done_\@:
-  mov64 r0, r2
-  rsh64 r0, 32
-  lsh64 r0, 32
+  mov32 r0, r2
+  xor64 r0, r2
   or64 r0, r4
 .endm
 
 # Exact 128-bit floor((a * b) / denom) -> \dst, exiting \err if denom == 0 or
 # quotient >= 2^64. Four paths handle every input without a bit-by-bit loop:
 #   1. a, b < 2^32   -> single mul64 + div64 (~11 CU)
-#   2. a * b < 2^64  -> single div64 (~36 CU)
-#   3. denom < 2^32  -> 2-step radix-2^32 div64 (~50 CU; covers bps / 1e6 / 1e9)
-#   4. denom >= 2^32 -> normalized radix-2^32 Knuth division (~80-125 CU)
+#   2. a * b < 2^64  -> single div64 (~33 CU)
+#   3. denom < 2^32  -> 2-step radix-2^32 div64 (~46 CU; covers bps / 1e6 / 1e9)
+#   4. denom >= 2^32 -> normalized radix-2^32 Knuth division (~72-148 CU)
+#
+# Inline footprint is ~1.26 KiB per call site; if invoked at many sites, wrap in
+# a local subroutine to share the code.
 #
 # Registers: \a, \b, \denom must live outside r0-r5 (e.g. r6-r9). Clobbers
-# r0-r5 (and writes the result to \dst, which may be r0 or any register).
+# r0-r5 (and writes the result to \dst, which may be r0 or any register in r0-r9).
 .macro STD_MUL_DIV dst, a, b, denom, err
   mov64 r3, \denom
   jne r3, 0, std_mul_div_nz_\@
@@ -317,9 +303,8 @@ std_mul_div_no_ovf_\@:
   div64 r0, r3
   ja std_mul_div_done_\@
 std_mul_div_hi_nz_\@:
-  mov64 r4, r3
-  rsh64 r4, 32
-  jne r4, 0, std_mul_div_wide_\@
+  lddw r4, 0x100000000
+  jge r3, r4, std_mul_div_wide_\@
   # Radix-2^32 division when denom < 2^32 (and hi < denom < 2^32)
   lsh64 r1, 32
   mov64 r4, r2
@@ -342,7 +327,8 @@ std_mul_div_done_\@:
 .endm
 
 # Exact 128-bit ceil((a * b) / denom) -> \dst, exiting \err if denom == 0 or
-# ceiling quotient >= 2^64. Shares the same four paths as STD_MUL_DIV.
+# ceiling quotient >= 2^64. Shares the same four paths as STD_MUL_DIV
+# (~15 / ~37 / ~52 / ~73-151 CU; ~1.38 KiB inline footprint per call site).
 #
 # Registers: \a, \b, \denom must live outside r0-r5 (e.g. r6-r9). Clobbers
 # r0-r5.
@@ -375,9 +361,8 @@ std_mul_div_ceil_no_ovf_\@:
   add64 r0, 1
   ja std_mul_div_ceil_done_\@
 std_mul_div_ceil_hi_nz_\@:
-  mov64 r4, r3
-  rsh64 r4, 32
-  jne r4, 0, std_mul_div_ceil_wide_\@
+  lddw r4, 0x100000000
+  jge r3, r4, std_mul_div_ceil_wide_\@
   lsh64 r1, 32
   mov64 r4, r2
   rsh64 r4, 32

@@ -113,15 +113,16 @@ std_sysvar_lrs_ok_\@:
 # dst <- Rent::minimum_balance(\space), matching Solana's formula:
 #   (((128 + space) * lamports_per_byte) as f64 * exemption_threshold) as u64
 #
-# Decodes the IEEE-754 f64 exemption_threshold in integer sBPF (using 128-bit
-# partial products via mul64), so it is exact for both SIMD-0194 (1.0) and
-# legacy (2.0) or custom thresholds. Exits \err on overflow or invalid
-# threshold.
+# Decodes the IEEE-754 f64 exemption_threshold in integer sBPF (truncating
+# the exact 128-bit integer product). Exact for SIMD-0194 (1.0), legacy (2.0),
+# and dyadic thresholds; on non-dyadic custom thresholds it may differ by at
+# most 1 lamport from f64 round-to-nearest-even. Exits \err on overflow or
+# invalid threshold.
 #
 # \space may be a register outside r0-r5 or an immediate < 2^31. \rent_slot is
 # the stack slot filled by STD_SYSVAR_RENT. Clobbers r0-r5.
 .macro STD_RENT_MIN_BALANCE dst, space, rent_slot, err
-  STD_STACK_ALLOC STD_RENT_SCRATCH, 16
+  STD_STACK_ALLOC STD_RENT_SCRATCH, 8
   mov64 r1, \space
   add64 r1, RENT_STORAGE_OVERHEAD
   jge r1, RENT_STORAGE_OVERHEAD, std_rent_mb_s1_\@
@@ -166,43 +167,37 @@ std_rent_mb_fok_\@:
   mov64 r0, 0
   ja std_rent_mb_done_\@
 std_rent_mb_norm_\@:
-  stxdw [r10 - STD_RENT_SCRATCH + 8], r3
   lddw r4, 0x000fffffffffffff
   and64 r2, r4
   lddw r4, 0x0010000000000000
   or64 r2, r4
 
-  # 128-bit product (r4:r5) = base * mant via four 32-bit partial products + mul64
-  ldxdw r0, [r10 - STD_RENT_SCRATCH + 0]
-  mov32 r4, r0
+  # 128-bit product (r4:r5) = base * mant via carry-folded 32-bit products + mul64
+  ldxdw r4, [r10 - STD_RENT_SCRATCH + 0]
+  mov32 r0, r4
   mov32 r1, r2
-  mov64 r5, r4
+  mov64 r5, r0
   mul64 r5, r1
+  rsh64 r5, 32
+  rsh64 r4, 32
+  mul64 r1, r4
+  add64 r1, r5
   mov64 r3, r2
   rsh64 r3, 32
-  mul64 r4, r3
-  rsh64 r0, 32
-  mul64 r1, r0
   mul64 r0, r3
-
-  rsh64 r5, 32
-  mov32 r3, r4
-  add64 r5, r3
+  mul64 r4, r3
   mov32 r3, r1
-  add64 r5, r3
-
-  rsh64 r4, 32
-  add64 r0, r4
+  add64 r0, r3
   rsh64 r1, 32
-  add64 r0, r1
-  rsh64 r5, 32
-  add64 r0, r5
-  mov64 r4, r0
+  add64 r4, r1
+  rsh64 r0, 32
+  add64 r4, r0
 
   ldxdw r5, [r10 - STD_RENT_SCRATCH + 0]
   mul64 r5, r2
 
-  ldxdw r3, [r10 - STD_RENT_SCRATCH + 8]
+  ldxdw r3, [r10 - \rent_slot + RENT_EXEMPTION_THRESHOLD]
+  rsh64 r3, 52
   jge r3, 1075, std_rent_mb_lsh_\@
   mov64 r1, 1075
   sub64 r1, r3
