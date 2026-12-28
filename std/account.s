@@ -3,7 +3,7 @@
 
 .use std.input : ACCT_LAMPORTS, ACCT_DATA_LEN, ACCT_ORIG_DATA_LEN, ACCT_DATA, ACCT_OWNER, MAX_GROWTH
 .use std.error : STD_ERR_ARITHMETIC_OVERFLOW
-.use std.assert : STD_FAIL, STD_REQUIRE_KEY_NEQ
+.use std.assert : STD_FAIL, STD_REQUIRE_PTR_NEQ
 .use std.math : STD_CHECKED_ADD, STD_CHECKED_SUB
 .use std.mem : STD_MEMZERO32
 
@@ -33,7 +33,7 @@
 # Prevents revival attacks from leaving stale data/discriminators behind.
 # \acct and \dest must live outside r0-r5 (e.g. r6-r9). Clobbers r0-r5.
 .macro STD_ACCT_CLOSE acct, dest, err
-  STD_REQUIRE_KEY_NEQ \acct, \dest, \err, r3
+  STD_REQUIRE_PTR_NEQ \acct, \dest, \err
   ldxdw r3, [\acct + ACCT_LAMPORTS]
   stdw [\acct + ACCT_LAMPORTS], 0
   ldxdw r4, [\dest + ACCT_LAMPORTS]

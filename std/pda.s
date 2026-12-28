@@ -94,11 +94,25 @@
 .endm
 
 # Exit \err unless the derived address at [r10 - STD_PDA_ADDR] equals
-# \acct's key. \acct must live outside r0-r3. Clobbers r0, r1, r3.
+# \acct's key. Compares directly against the stack displacement without
+# reconstructing a pointer register. \acct must live outside r0-r1.
+# Clobbers r0, r1.
 .macro STD_PDA_REQUIRE_DERIVED acct, err
-  mov64 r3, r10
-  sub64 r3, STD_PDA_ADDR
-  STD_REQUIRE_MEM_EQ32 \acct, ACCT_KEY, r3, 0, \err, r1
+  ldxdw r0, [\acct + ACCT_KEY + 0]
+  ldxdw r1, [r10 - STD_PDA_ADDR + 0]
+  jne r0, r1, std_pda_req_no_\@
+  ldxdw r0, [\acct + ACCT_KEY + 8]
+  ldxdw r1, [r10 - STD_PDA_ADDR + 8]
+  jne r0, r1, std_pda_req_no_\@
+  ldxdw r0, [\acct + ACCT_KEY + 16]
+  ldxdw r1, [r10 - STD_PDA_ADDR + 16]
+  jne r0, r1, std_pda_req_no_\@
+  ldxdw r0, [\acct + ACCT_KEY + 24]
+  ldxdw r1, [r10 - STD_PDA_ADDR + 24]
+  jeq r0, r1, std_pda_req_ok_\@
+std_pda_req_no_\@:
+  STD_FAIL \err
+std_pda_req_ok_\@:
 .endm
 
 # \acct.key == PDA(seeds[0..\n], 32 bytes at \prog)? The bump is the last

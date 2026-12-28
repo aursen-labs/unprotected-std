@@ -22,7 +22,7 @@
 .equ CPI_IX_SIZE,   40
 .equ CPI_INFO_SIZE, 56
 
-# One AccountMeta at [\dst + \off]. Clobbers \t0.
+# One AccountMeta at [\dst + \off] copying privileges from \acct. Clobbers \t0.
 .macro STD_CPI_META dst, off, acct, t0
   mov64 \t0, \acct
   add64 \t0, ACCT_KEY
@@ -31,6 +31,18 @@
   stxb [\dst + \off + 8], \t0
   ldxb \t0, [\acct + ACCT_IS_SIGNER]
   stxb [\dst + \off + 9], \t0
+.endm
+
+# One AccountMeta at [\dst + \off] with packed immediate flags (little-endian
+# u16: low byte = is_writable, high byte = is_signer; e.g. 0x0101 = w+s,
+# 0x0001 = w, 0x0100 = s, 0x0000 = ro). Saves 3 insns vs STD_CPI_META when
+# callee privileges are known statically; the runtime still enforces caller
+# privileges during sol_invoke_signed_c. Clobbers \t0.
+.macro STD_CPI_META_FLAGS dst, off, acct, flags, t0
+  mov64 \t0, \acct
+  add64 \t0, ACCT_KEY
+  stxdw [\dst + \off + 0], \t0
+  sth [\dst + \off + 8], \flags
 .endm
 
 # One AccountInfo at [\dst + \off]. Chains field pointers in ascending offset
@@ -68,6 +80,18 @@
   stxdw [\dst + \off + 32], \t0
 .endm
 
+# One Instruction at [\dst + \off] with immediate \nmetas and \dlen (uses stdw
+# directly, saving 2 instructions over STD_CPI_IX). Clobbers \t0.
+.macro STD_CPI_IX_IMM dst, off, prog, metas, nmetas, data, dlen, t0
+  mov64 \t0, \prog
+  add64 \t0, ACCT_KEY
+  stxdw [\dst + \off + 0], \t0
+  stxdw [\dst + \off + 8], \metas
+  stdw [\dst + \off + 16], \nmetas
+  stxdw [\dst + \off + 24], \data
+  stdw [\dst + \off + 32], \dlen
+.endm
+
 # System program transfer: \lamports from \from to \to, both as account
 # pointers, \sysprog the System program's account pointer.
 #
@@ -80,8 +104,8 @@
   # metas at r10-32, ix data at r10-48, Instruction at r10-88, infos at r10-200
   mov64 r4, r10
   sub64 r4, 32
-  STD_CPI_META r4, 0,  \from, r3
-  STD_CPI_META r4, 16, \to,   r3
+  STD_CPI_META_FLAGS r4, 0,  \from, 0x0101, r3
+  STD_CPI_META_FLAGS r4, 16, \to,   0x0001, r3
 
   mov64 r5, r4
   sub64 r5, 16
@@ -91,7 +115,7 @@
 
   mov64 r1, r5
   sub64 r1, 40
-  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 12, r3
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 12, r3
 
   mov64 r2, r1
   sub64 r2, 112
@@ -129,13 +153,12 @@
 
   mov64 r4, r10
   sub64 r4, STD_SCA_METAS
-  STD_CPI_META r4, 0,  \payer, r3
-  STD_CPI_META r4, 16, \new,   r3
-  stb [r4 + 25], 1
+  STD_CPI_META_FLAGS r4, 0,  \payer, 0x0101, r3
+  STD_CPI_META_FLAGS r4, 16, \new,   0x0101, r3
 
   # bincode CreateAccount: u32 0, u64 lamports, u64 space, pubkey owner
-  mov64 r5, r10
-  sub64 r5, STD_SCA_DATA
+  mov64 r5, r4
+  sub64 r5, STD_SCA_DATA - STD_SCA_METAS
   stw [r5 + 0], STD_SYS_CREATE_ACCOUNT
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
@@ -150,12 +173,12 @@
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 44], r3
 
-  mov64 r1, r10
-  sub64 r1, STD_SCA_IX
-  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 52, r3
+  mov64 r1, r4
+  sub64 r1, STD_SCA_IX - STD_SCA_METAS
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 52, r3
 
-  mov64 r2, r10
-  sub64 r2, STD_SCA_INFOS
+  mov64 r2, r5
+  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
   STD_CPI_INFO r2, 0,  \payer, r3
   STD_CPI_INFO r2, 56, \new,   r3
 
@@ -274,22 +297,21 @@ std_sys_create_account_call_\@:
 
   mov64 r4, r10
   sub64 r4, STD_STS_METAS
-  STD_CPI_META r4, 0,  \from, r3
-  stb [r4 + 9], 1
-  STD_CPI_META r4, 16, \to,   r3
+  STD_CPI_META_FLAGS r4, 0,  \from, 0x0101, r3
+  STD_CPI_META_FLAGS r4, 16, \to,   0x0001, r3
 
-  mov64 r5, r10
-  sub64 r5, STD_STS_DATA
+  mov64 r5, r4
+  sub64 r5, STD_STS_DATA - STD_STS_METAS
   stw [r5 + 0], STD_SYS_TRANSFER
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
 
-  mov64 r1, r10
-  sub64 r1, STD_STS_IX
-  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 12, r3
+  mov64 r1, r4
+  sub64 r1, STD_STS_IX - STD_STS_METAS
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 12, r3
 
-  mov64 r2, r10
-  sub64 r2, STD_STS_INFOS
+  mov64 r2, r5
+  sub64 r2, STD_STS_INFOS - STD_STS_DATA
   STD_CPI_INFO r2, 0,  \from, r3
   STD_CPI_INFO r2, 56, \to,   r3
 
@@ -323,21 +345,20 @@ std_sys_transfer_signed_call_\@:
 
   mov64 r4, r10
   sub64 r4, STD_SAL_METAS
-  STD_CPI_META r4, 0, \acct, r3
-  stb [r4 + 9], 1
+  STD_CPI_META_FLAGS r4, 0, \acct, 0x0101, r3
 
-  mov64 r5, r10
-  sub64 r5, STD_SAL_DATA
+  mov64 r5, r4
+  sub64 r5, STD_SAL_DATA - STD_SAL_METAS
   stw [r5 + 0], STD_SYS_ALLOCATE_IX
   mov64 r3, \space
   stxdw [r5 + 4], r3
 
-  mov64 r1, r10
-  sub64 r1, STD_SAL_IX
-  STD_CPI_IX r1, 0, \sysprog, r4, 1, r5, 12, r3
+  mov64 r1, r4
+  sub64 r1, STD_SAL_IX - STD_SAL_METAS
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 1, r5, 12, r3
 
-  mov64 r2, r10
-  sub64 r2, STD_SAL_INFOS
+  mov64 r2, r5
+  sub64 r2, STD_SAL_INFOS - STD_SAL_DATA
   STD_CPI_INFO r2, 0, \acct, r3
 
   mov64 r4, 0
@@ -368,11 +389,10 @@ std_sys_allocate_call_\@:
 
   mov64 r4, r10
   sub64 r4, STD_SAS_METAS
-  STD_CPI_META r4, 0, \acct, r3
-  stb [r4 + 9], 1
+  STD_CPI_META_FLAGS r4, 0, \acct, 0x0101, r3
 
-  mov64 r5, r10
-  sub64 r5, STD_SAS_DATA
+  mov64 r5, r4
+  sub64 r5, STD_SAS_DATA - STD_SAS_METAS
   stw [r5 + 0], STD_SYS_ASSIGN_IX
   ldxdw r3, [\ownerp + 0]
   stxdw [r5 + 4], r3
@@ -383,12 +403,12 @@ std_sys_allocate_call_\@:
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 28], r3
 
-  mov64 r1, r10
-  sub64 r1, STD_SAS_IX
-  STD_CPI_IX r1, 0, \sysprog, r4, 1, r5, 36, r3
+  mov64 r1, r4
+  sub64 r1, STD_SAS_IX - STD_SAS_METAS
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 1, r5, 36, r3
 
-  mov64 r2, r10
-  sub64 r2, STD_SAS_INFOS
+  mov64 r2, r5
+  sub64 r2, STD_SAS_INFOS - STD_SAS_DATA
   STD_CPI_INFO r2, 0, \acct, r3
 
   mov64 r4, 0
@@ -447,13 +467,12 @@ std_sys_assign_call_\@:
 
   mov64 r4, r10
   sub64 r4, STD_SCA_METAS
-  STD_CPI_META r4, 0,  \new,   r3
-  stb [r4 + 9], 1
-  STD_CPI_META r4, 16, \payer, r3
+  STD_CPI_META_FLAGS r4, 0,  \new,   0x0101, r3
+  STD_CPI_META_FLAGS r4, 16, \payer, 0x0101, r3
 
   # bincode CreateAccountAllowPrefund: u32 13, u64 lamports, u64 space, pubkey owner
-  mov64 r5, r10
-  sub64 r5, STD_SCA_DATA
+  mov64 r5, r4
+  sub64 r5, STD_SCA_DATA - STD_SCA_METAS
   stw [r5 + 0], STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
@@ -468,12 +487,12 @@ std_sys_assign_call_\@:
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 44], r3
 
-  mov64 r1, r10
-  sub64 r1, STD_SCA_IX
-  STD_CPI_IX r1, 0, \sysprog, r4, 2, r5, 52, r3
+  mov64 r1, r4
+  sub64 r1, STD_SCA_IX - STD_SCA_METAS
+  STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 52, r3
 
-  mov64 r2, r10
-  sub64 r2, STD_SCA_INFOS
+  mov64 r2, r5
+  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
   STD_CPI_INFO r2, 0,  \new,   r3
   STD_CPI_INFO r2, 56, \payer, r3
 
