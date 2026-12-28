@@ -1612,7 +1612,12 @@ fn namespace_candidates(ns: &str, member: &str) -> Vec<String> {
             let mut v = vec![format!("STD_{up}")];
             if matches!(
                 up.as_str(),
-                "DISPATCH" | "DISPATCH8_BEGIN" | "DISPATCH8_CASE" | "DISPATCH8_END" | "DEF_STR"
+                "DISPATCH"
+                    | "DISPATCH_FROM"
+                    | "DISPATCH8_BEGIN"
+                    | "DISPATCH8_CASE"
+                    | "DISPATCH8_END"
+                    | "DEF_STR"
             ) {
                 v.push(up);
             }
@@ -2496,15 +2501,7 @@ fn emit_seed_from_mem(
     }
 
     let tail = tail.trim();
-    if tail.is_empty() {
-        out.push_str(&format!(
-            "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
-            seed_off + 8
-        ));
-        return Ok(());
-    }
-
-    out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n"));
+    let mut terms: Vec<(char, &str)> = Vec::new();
     let mut rest = tail;
     while !rest.is_empty() {
         let (sign, after_sign) = if let Some(r) = rest.strip_prefix('+') {
@@ -2519,10 +2516,31 @@ fn emit_seed_from_mem(
         let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
         let term = after_sign[..next_op].trim();
         if !term.is_empty() && term != "0" {
+            terms.push((sign, term));
+        }
+        rest = after_sign[next_op..].trim_start();
+    }
+
+    if terms.is_empty() {
+        out.push_str(&format!(
+            "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
+            seed_off + 8
+        ));
+        return Ok(());
+    }
+
+    out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n"));
+    if terms.iter().all(|(s, _)| *s == '+') {
+        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
+        out.push_str(&format!("  add64 \\_tmp, {}\n", expr.join(" + ")));
+    } else if terms.iter().all(|(s, _)| *s == '-') {
+        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
+        out.push_str(&format!("  sub64 \\_tmp, {}\n", expr.join(" + ")));
+    } else {
+        for (sign, term) in terms {
             let op = if sign == '+' { "add64" } else { "sub64" };
             out.push_str(&format!("  {op} \\_tmp, {term}\n"));
         }
-        rest = after_sign[next_op..].trim_start();
     }
     out.push_str(&format!(
         "  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",

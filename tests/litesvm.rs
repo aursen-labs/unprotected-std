@@ -2686,3 +2686,147 @@ entrypoint:
     );
     assert_eq!(bad_res.program_result, Err(ProgramError::InvalidSeeds));
 }
+
+/// Execute DISPATCH_FROM (including r0 = ix_data_len preservation),
+/// require.ptr_neq, std.fail32, and sysvar.rent_min_balance_fast under LiteSVM.
+#[test]
+fn stdlib_dispatch_from_ptr_neq_fail32_and_rent_fast() {
+    if Command::new("sbpf").arg("--version").output().is_err() {
+        assert!(
+            env::var_os("CI").is_none(),
+            "sbpf must be on PATH in CI (refusing to silently skip execution tests)"
+        );
+        return;
+    }
+
+    let program_src = r#"
+.use std.lib
+
+.accounts TwoAccts
+  a
+  b
+.end
+
+.globl entrypoint
+entrypoint:
+  DISPATCH_FROM 1, ix_check_len_and_ptr, ix_rent_fast, ix_fail32
+
+# 1: Verifies r0 == ix_data_len from DISPATCH_FROM and require.ptr_neq a, b
+.proc ix_check_len_and_ptr, TwoAccts
+  require.eq r0, 5, err.invalid_instruction_data
+  require.num_accounts r1, TwoAccts.len, err.not_enough_account_keys
+  acct.load accts, a=r6, b=r7
+  require.ptr_neq a, b, err.invalid_argument
+  mov64 r0, 0
+  exit
+
+# 2: Computes STD_RENT_MIN_BALANCE_FAST for space=u64 at [r2+1] and returns via set_return_data
+.proc ix_rent_fast, TwoAccts
+  require.eq r0, 9, err.invalid_instruction_data
+  ldxdw r6, [r2 + 1]
+  STD_STACK_RESET
+  STD_STACK_ALLOC RENT_OUT, 8
+  sysvar.rent RENT_SLOT
+  sysvar.rent_min_balance_fast r7, r6, RENT_SLOT, err.arithmetic_overflow
+  stxdw [r10 - RENT_OUT], r7
+  mov64 r1, r10
+  sub64 r1, RENT_OUT
+  mov64 r2, 8
+  call sol_set_return_data
+  mov64 r0, 0
+  exit
+
+# 3: Exits with compact 16-byte STD_FAIL32 custom error 42
+.proc ix_fail32, TwoAccts
+  std.fail32 42
+"#;
+
+    let dir = env::temp_dir().join(format!("unprotected-std-opt-exec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/opt")).unwrap();
+    fs::write(dir.join("src/opt/opt.s"), program_src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_unprotected-std"))
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "opt build failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let elf = fs::read(dir.join("deploy/opt.so")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let svm = setup(&elf);
+    let acct_a = Pubkey::new_unique();
+    let acct_b = Pubkey::new_unique();
+    let ix_with = |data: Vec<u8>, a: Pubkey, b: Pubkey| Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(a, false),
+            AccountMeta::new_readonly(b, false),
+        ],
+        data,
+    };
+
+    // Tag 0 rejected by DISPATCH_FROM 1
+    let r0 = run(&svm, &ix_with(vec![0], acct_a, acct_b), &[]);
+    assert_eq!(r0.program_result, Err(ProgramError::InvalidInstructionData));
+
+    // Tag 1 with wrong ix_data_len fails r0 == 5 check
+    let r1_bad_len = run(&svm, &ix_with(vec![1, 0, 0], acct_a, acct_b), &[]);
+    assert_eq!(
+        r1_bad_len.program_result,
+        Err(ProgramError::InvalidInstructionData)
+    );
+
+    // Tag 1 with distinct accounts passes
+    let r1_ok = run(&svm, &ix_with(vec![1, 2, 3, 4, 5], acct_a, acct_b), &[]);
+    assert_eq!(r1_ok.program_result, Ok(()), "{:?}", r1_ok.logs);
+
+    // Tag 1 with duplicate accounts fails require.ptr_neq
+    let r1_dup = run(&svm, &ix_with(vec![1, 2, 3, 4, 5], acct_a, acct_a), &[]);
+    assert_eq!(r1_dup.program_result, Err(ProgramError::InvalidArgument));
+
+    // Tag 2: STD_RENT_MIN_BALANCE_FAST matches Rent::minimum_balance on 2.0 and 1.0, rejects 1.5
+    let space = 165u64;
+    let mut rent_ix_data = vec![2u8];
+    rent_ix_data.extend_from_slice(&space.to_le_bytes());
+
+    let mut svm_rent = svm.clone();
+    let mut rent = svm_rent.get_sysvar::<Rent>();
+    for threshold in [2.0_f64, 1.0_f64] {
+        #[allow(deprecated)]
+        {
+            rent.exemption_threshold = threshold.to_le_bytes();
+            svm_rent.set_sysvar(&rent);
+        }
+        let r2 = run(
+            &svm_rent,
+            &ix_with(rent_ix_data.clone(), acct_a, acct_b),
+            &[],
+        );
+        assert_eq!(r2.program_result, Ok(()), "{:?}", r2.logs);
+        assert_eq!(
+            read_u64_le(&r2.return_data, 0),
+            rent.minimum_balance(space as usize)
+        );
+    }
+
+    #[allow(deprecated)]
+    {
+        rent.exemption_threshold = 1.5_f64.to_le_bytes();
+        svm_rent.set_sysvar(&rent);
+    }
+    let r2_exotic = run(&svm_rent, &ix_with(rent_ix_data, acct_a, acct_b), &[]);
+    assert_eq!(
+        r2_exotic.program_result,
+        Err(ProgramError::ArithmeticOverflow)
+    );
+
+    // Tag 3: STD_FAIL32 returns ProgramError::Custom(42)
+    let r3 = run(&svm, &ix_with(vec![3], acct_a, acct_b), &[]);
+    assert_eq!(r3.program_result, Err(ProgramError::Custom(42)));
+}

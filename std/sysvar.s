@@ -244,6 +244,46 @@ std_rent_mb_done_\@:
   mov64 \dst, r0
 .endm
 
+# Compact overflow-checked Rent::minimum_balance(\space) supporting the two
+# standard Solana exemption thresholds: SIMD-0194 (1.0) and legacy (2.0).
+# Exits \err on arithmetic overflow or any other threshold. Uses ~28 slots
+# (~224 B) vs 117 slots (936 B) for full IEEE-754 STD_RENT_MIN_BALANCE, with no
+# extra stack scratch allocation.
+#
+# \space may be a register outside r0-r3 or an immediate < 2^31. \rent_slot is
+# the stack slot filled by STD_SYSVAR_RENT. Clobbers r0-r3.
+.macro STD_RENT_MIN_BALANCE_FAST dst, space, rent_slot, err
+  mov64 r1, \space
+  add64 r1, RENT_STORAGE_OVERHEAD
+  jge r1, RENT_STORAGE_OVERHEAD, std_rent_mbf_s1_\@
+  STD_FAIL \err
+std_rent_mbf_s1_\@:
+  ldxdw r2, [r10 - \rent_slot + RENT_LAMPORTS_PER_BYTE]
+  mov64 r3, r1
+  mul64 r1, r2
+  jeq r2, 0, std_rent_mbf_s2_\@
+  mov64 r0, r1
+  div64 r0, r2
+  jeq r0, r3, std_rent_mbf_s2_\@
+  STD_FAIL \err
+std_rent_mbf_s2_\@:
+  ldxdw r2, [r10 - \rent_slot + RENT_EXEMPTION_THRESHOLD]
+  lddw r3, 0x3ff0000000000000
+  jne r2, r3, std_rent_mbf_not1_\@
+  mov64 \dst, r1
+  ja std_rent_mbf_done_\@
+std_rent_mbf_not1_\@:
+  lddw r3, 0x4000000000000000
+  jne r2, r3, std_rent_mbf_err_\@
+  jsge r1, 0, std_rent_mbf_2ok_\@
+std_rent_mbf_err_\@:
+  STD_FAIL \err
+std_rent_mbf_2ok_\@:
+  mov64 \dst, r1
+  lsh64 \dst, 1
+std_rent_mbf_done_\@:
+.endm
+
 # Instructions sysvar (Sysvar1nstructions1111111111111111111111111) helpers.
 # SECURITY: always verify the account key with STD_REQUIRE_INSTRUCTIONS_SYSVAR
 # (from std.ids) before reading, or an attacker can pass a forged account.

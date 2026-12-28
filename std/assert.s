@@ -12,6 +12,14 @@
   exit
 .endm
 
+# Compact 16-byte exit for custom error codes 1..=0x7fffffff (mov32 zero-extends
+# into r0 in sBPF v3, saving 8 bytes over STD_FAIL's 16-byte lddw). Do NOT use
+# for 64-bit builtin STD_ERR_* constants (their high 32 bits would be dropped).
+.macro STD_FAIL32 err
+  mov32 r0, \err
+  exit
+.endm
+
 # Fail with \err unless \reg == \val (register or signed 32-bit immediate).
 # Clobbers r0 only on failure.
 .macro STD_REQUIRE_EQ reg, val, err
@@ -209,6 +217,17 @@ std_require_zero32_ok_\@:
 # \acct's key is the System Program (all-zero pubkey). Clobbers r0 and \tmp.
 .macro STD_REQUIRE_SYSTEM_PROGRAM acct, err, tmp
   STD_REQUIRE_ZERO32 \acct, ACCT_KEY, \err, \tmp
+.endm
+
+# Canonical-pointer distinctness check for ABI v1 / SIMD-0449 account pointers:
+# the runtime resolves duplicate account indices to the same canonical record,
+# so two account pointers refer to distinct accounts iff their addresses differ.
+# 1 CU and 4 slots vs 3-12 CU and 15 slots for 32-byte STD_REQUIRE_KEY_NEQ.
+# Clobbers r0 only on failure.
+.macro STD_REQUIRE_PTR_NEQ acct_a, acct_b, err
+  jne \acct_a, \acct_b, std_require_ptr_neq_ok_\@
+  STD_FAIL \err
+std_require_ptr_neq_ok_\@:
 .endm
 
 # \acct_a.key != \acct_b.key (prevents aliasing / self-transfer bugs).

@@ -1076,9 +1076,9 @@ mod tests {
         }
     }
 
-    /// A named import from std.pda reaches across modules: the compare it
-    /// invokes in std.assert, the exit it invokes there, and the input-layout
-    /// offset it names — and nothing else from those modules.
+    /// A named import from std.pda reaches across modules: the exit it invokes
+    /// in std.assert and the input-layout offset it names — and nothing else
+    /// from those modules.
     #[test]
     fn selective_import_reaches_across_modules() {
         let out = expand(
@@ -1091,7 +1091,6 @@ mod tests {
             ".macro STD_PDA_CHECK ",
             ".macro STD_PDA_REQUIRE_DERIVED ",
             ".macro STD_PDA_STAGE8 ",
-            ".macro STD_REQUIRE_MEM_EQ32 ",
             ".macro STD_FAIL ",
             ".equ STD_PDA_MARKER,",
             ".equ STD_PDA_ADDR,",
@@ -1121,6 +1120,7 @@ mod tests {
             exports(source),
             BTreeSet::from([
                 "DISPATCH".to_string(),
+                "DISPATCH_FROM".to_string(),
                 "DISPATCH8_BEGIN".to_string(),
                 "DISPATCH8_CASE".to_string(),
                 "DISPATCH8_END".to_string(),
@@ -2982,5 +2982,64 @@ entrypoint:
 "
         );
         expand(&ok_src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn pda_seeds_folds_constant_offsets_and_elides_zero() {
+        let src = "\
+.use std.lib
+.accounts A
+  tok Token
+.end
+.proc ix_t, A
+  acct.load accts, tok=r7
+  pda.seeds seeds=r1, stage=r2, r0, [tok.data.owner], [tok.data.mint], [r7 + 0]:8
+  exit
+";
+        let out = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+        // Multi-term positive offset folds into a single add64
+        assert!(
+            out.contains("add64 \\_tmp, ACCT_DATA + SPL_ACCT_OWNER"),
+            "{out}"
+        );
+        // Zero-only offset skips mov64/add64 and stores base register directly
+        assert!(out.contains("stxdw [\\_seeds + 32], r7"), "{out}");
+    }
+
+    #[test]
+    fn optimized_stdlib_macros_lower_and_resolve() {
+        let src = "\
+.use std.lib
+.accounts A
+  a
+  b
+.end
+.globl entrypoint
+entrypoint:
+  std.dispatch_from 1, ix_one
+.proc ix_one, A
+  .frame
+    rent_out: u64
+  .end
+  acct.load accts, a=r6, b=r7
+  require.ptr_neq a, b, err.invalid_argument
+  sysvar.rent RENT_SLOT
+  sysvar.rent_min_balance_fast r8, 128, RENT_SLOT, err.arithmetic_overflow
+  stxdw [sp.rent_out], r8
+  std.fail32 42
+";
+        let out = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+        assert!(out.contains("DISPATCH_FROM 1, ix_one"), "{out}");
+        assert!(
+            out.contains("STD_REQUIRE_PTR_NEQ r6, r7, STD_ERR_INVALID_ARGUMENT"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "STD_RENT_MIN_BALANCE_FAST r8, 128, RENT_SLOT, STD_ERR_ARITHMETIC_OVERFLOW"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("STD_FAIL32 42"), "{out}");
     }
 }
