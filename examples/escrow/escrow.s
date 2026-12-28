@@ -240,9 +240,15 @@ mk_save_topup:
   require.data_len vault, Token.size, err.invalid_account_data
   require.mem_eq32 vault.data.mint, escrow.data.mint_a, err.invalid_account_data, r1
   require.mem_eq32 vault.data.owner, escrow.key, err.illegal_owner, r1
+  # `expected_deposit` is a minimum: anyone can donate to the vault, so an
+  # exact match would let a 1-unit transfer front-run every Take. Sweep the
+  # live balance so CloseAccount still sees an empty vault.
   ldxdw r0, [vault.data.amount]
   ldxdw r1, [sp.deposit]
-  require.eq r0, r1, err.invalid_argument
+  jge r0, r1, tk_deposit_ok
+  std.fail err.invalid_argument
+tk_deposit_ok:
+  stxdw [sp.deposit], r0
 
   ldxdw taker_ata_a=r2, [accts.taker_ata_a]
   require.writable taker_ata_a, err.invalid_argument
@@ -269,6 +275,9 @@ mk_save_topup:
   ldxdw accts=r4, [sp.accts]
   ldxdw taker_ata_b=r1, [accts.taker_ata_b]
   ldxdw maker_ata_b=r2, [accts.maker_ata_b]
+  # An SPL self-transfer succeeds without moving tokens: a taker holding a
+  # delegation on the maker's account could otherwise "pay" with a no-op.
+  require.ptr_neq taker_ata_b, maker_ata_b, err.invalid_argument
   ldxdw receive=r5, [sp.receive]
   spl.transfer src: taker_ata_b, dst: maker_ata_b, auth: taker, token_prog: tokprog, amount: receive, signers: 0, nsigners: 0
 

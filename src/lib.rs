@@ -602,10 +602,13 @@ enum Def {
     Label,
 }
 
-/// Strip `# ...` comment from a line, respecting double-quoted strings.
+/// Strip a `# ...`, `// ...` or `; ...` comment (the three forms the assembler
+/// accepts) from a line, respecting double-quoted strings and the `;` inside
+/// `[u8; N]` field types.
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
+    let mut depth = 0usize;
     for (i, c) in line.char_indices() {
         if in_str {
             if escaped {
@@ -617,7 +620,14 @@ fn strip_comment(line: &str) -> &str {
             }
         } else if c == '"' {
             in_str = true;
-        } else if c == '#' {
+        } else if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth = depth.saturating_sub(1);
+        } else if c == '#'
+            || (c == ';' && depth == 0)
+            || (c == '/' && line[i + 1..].starts_with('/'))
+        {
             return &line[..i];
         }
     }
@@ -799,7 +809,7 @@ fn split_items(src: &str) -> Vec<Item> {
             (None, None) => {
                 pending.push_str(line);
                 pending.push('\n');
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if !strip_comment(trimmed).is_empty() {
                     items.push(Item::unnamed(std::mem::take(&mut pending), pending_start));
                 }
             }
@@ -884,7 +894,7 @@ fn split_list(list: &str) -> Vec<&str> {
 /// `.use a.b : x, y` -> `("a.b", Some(["x", "y"]))`.
 fn parse_use(trimmed: &str) -> Option<(&str, Option<Vec<&str>>)> {
     let rest = trimmed.strip_prefix(".use")?;
-    let rest = rest.split('#').next()?;
+    let rest = strip_comment(rest);
     let (module, imports) = match rest.split_once(':') {
         Some((module, names)) => {
             let names = split_list(names);
@@ -3074,5 +3084,150 @@ entrypoint:
         assert!(out.contains("STD_FAIL32 ERR_CUSTOM"), "{out}");
         assert!(out.contains("STD_FAIL32 99"), "{out}");
         assert!(out.contains("STD_FAIL STD_ERR_INVALID_ARGUMENT"), "{out}");
+    }
+
+    #[test]
+    fn immediates_wider_than_32_bits_are_rejected_outside_lddw() {
+        let expand_err = |body: &str| {
+            let src = format!(".use std.lib\n.proc ix\n{body}  exit\n");
+            expand(&src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err()
+        };
+        // Primitive instruction: builtin error codes are `n << 32`.
+        let err = expand_err("  mov64 r0, err.invalid_argument\n");
+        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
+        // String immediate longer than 4 bytes.
+        let err = expand_err("  jeq r2, \"escrow\", done\ndone:\n");
+        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
+        // Literal passed through a macro into a 32-bit slot.
+        let err = expand_err("  math.min r6, 3000000000\n");
+        assert!(err.contains("math.min"), "{err}");
+        let err = expand_err("  std.fail32 err.invalid_argument\n");
+        assert!(err.contains("std.fail32"), "{err}");
+
+        let err = expand_err("  ldxdw r0, [r7 + 40000]\n");
+        assert!(err.contains("16-bit displacement"), "{err}");
+
+        // `lddw`, 32-bit patterns on 32-bit ops, and negatives stay legal.
+        let ok = "\
+.use std.lib
+.proc ix
+  lddw r1, \"escrow\"
+  lddw r0, err.invalid_argument
+  and32 r1, 0xffffffff
+  and64 r3, -8
+  math.min r6, 2000000000
+  exit
+";
+        expand(ok, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn std_fail_is_not_narrowed_for_redefined_or_conditional_symbols() {
+        let src = "\
+.use std.assert
+.equ ERR_A, 0x300000000
+.if ABI == 1
+.equ ERR_B, 0x300000000
+.else
+.equ ERR_B, 3
+.endif
+.proc ix
+  std.fail ERR_A
+  std.fail ERR_B
+.equ ERR_A, 3
+";
+        let defines = BTreeMap::from([("ABI".to_string(), 1)]);
+        let out = expand(src, &crate::modules(vec![]), &defines).unwrap();
+        assert!(out.contains("STD_FAIL ERR_A"), "{out}");
+        assert!(out.contains("STD_FAIL ERR_B"), "{out}");
+    }
+
+    #[test]
+    fn struct_field_beyond_i16_displacement_is_rejected() {
+        let src = "\
+.use std.lib
+.struct Big
+  disc: u8
+  buf: [u8; 40000]
+  authority: pubkey
+.end
+.accounts Accts
+  state Big
+.end
+.proc ix, Accts
+  acct.load accts, state=r7
+  ldxb r0, [state.data.disc]
+  ldxdw r0, [state.data.authority]
+  exit
+";
+        let err = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("state.data.authority") && err.contains("16-bit"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn second_frame_and_parenthesized_seed_offset_are_rejected() {
+        let two_frames = "\
+.use std.lib
+.proc ix
+  .frame
+    a: u64
+  .end
+  .frame
+    b: u64
+  .end
+  exit
+";
+        let err = expand(two_frames, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("already has a `.frame`"), "{err}");
+
+        let seeds = "\
+.use std.lib
+.proc ix
+  pda.seeds seeds=r1, stage=r2, r0, [r10 - (40 - 8)]:8
+  exit
+";
+        let err = expand(seeds, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("parenthesized memory offset"), "{err}");
+        let err = expand(
+            &seeds.replace("(40 - 8)", "-8"),
+            &crate::modules(vec![]),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported memory offset"), "{err}");
+
+        let late_frame = "\
+.use std.lib
+.proc ix
+  sysvar.clock CLK
+  .frame
+    a: u64
+  .end
+  exit
+";
+        let err = expand(late_frame, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("must come before any instruction"), "{err}");
+    }
+
+    #[test]
+    fn trailing_slash_and_semicolon_comments_do_not_hide_aliasing() {
+        assert_eq!(strip_comment("mov64 r0, 1 // x"), "mov64 r0, 1 ");
+        assert_eq!(strip_comment("mov64 r0, 1 ; x"), "mov64 r0, 1 ");
+        assert_eq!(strip_comment("  buf: [u8; 4] # x"), "  buf: [u8; 4] ");
+        assert_eq!(strip_comment(".ascii \"a;//b\""), ".ascii \"a;//b\"");
+
+        for comment in ["// tmp", "; tmp"] {
+            let src = format!(
+                ".use std.lib\n.proc ix\n  require.owner r6, r5, err.illegal_owner, r0 {comment}\n  exit\n"
+            );
+            let plain =
+                ".use std.lib\n.proc ix\n  require.owner r6, r5, err.illegal_owner, r0\n  exit\n";
+            let want = expand(plain, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+            let got = expand(&src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+            assert_eq!(got, want);
+        }
     }
 }

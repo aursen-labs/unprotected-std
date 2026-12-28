@@ -444,7 +444,8 @@ fn dispatch8_routes_and_rejects() {
         &[],
     );
     assert_eq!(res.program_result, Ok(()));
-    assert_eq!(res.return_data, vec![0xbb]);
+    // ix_beta returns r0, which must be ix_data_len (11), not the discriminator.
+    assert_eq!(res.return_data, vec![11]);
 
     // Too short (< 8 bytes) rejected
     let res = run(
@@ -2265,6 +2266,32 @@ fn escrow_example_make_take_and_refund() {
     bad_rcv_take.data[9..17].copy_from_slice(&199u64.to_le_bytes());
     assert_eq!(
         run(&svm, &bad_rcv_take, &take_accounts).program_result,
+        Err(ProgramError::InvalidArgument)
+    );
+
+    // A donation to the vault cannot block Take: `expected_deposit` is a
+    // minimum, and the taker receives the whole live balance.
+    let mut donated_accts = take_accounts.clone();
+    donated_accts[5].1 = spl_token_account(mint_a, escrow, deposit + 1, vault_rent);
+    let donated_res = run(&svm, &take_ix, &donated_accts);
+    assert_eq!(
+        donated_res.program_result,
+        Ok(()),
+        "donated take: {:?}",
+        donated_res.logs
+    );
+    assert_eq!(
+        token_amount(donated_res.get_account(&taker_ata_a).unwrap()),
+        deposit + 1
+    );
+    assert_eq!(donated_res.get_account(&vault).unwrap().lamports, 0);
+
+    // Paying the maker from the maker's own account (an SPL self-transfer
+    // moves nothing) rejected
+    let mut self_pay_ix = take_ix.clone();
+    self_pay_ix.accounts[7] = AccountMeta::new(maker_ata_b, false);
+    assert_eq!(
+        run(&svm, &self_pay_ix, &take_accounts).program_result,
         Err(ProgramError::InvalidArgument)
     );
 

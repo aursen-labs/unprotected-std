@@ -41,6 +41,9 @@ pub struct MacroTable {
     /// Known compile-time integer constants (from config `defines` and
     /// top-level `.equ` literals) for evaluating `.if` inside macros.
     pub defines: BTreeMap<String, i64>,
+    /// `.equ` symbols defined more than once or under a top-level `.if`:
+    /// `defines` holds only their last value, not the one live at a given line.
+    pub ambiguous: BTreeSet<String>,
 }
 
 impl MacroTable {
@@ -56,10 +59,18 @@ impl MacroTable {
     /// Parse macro definitions and symbol names from an assembly source string.
     pub fn ingest(&mut self, src: &str) {
         let mut cur: Option<MacroDef> = None;
+        let mut if_depth = 0usize;
         for line in src.lines() {
             let code = strip_comment(line).trim();
             if code.is_empty() {
                 continue;
+            }
+            if cur.is_none() {
+                if strip_keyword(code, ".if").is_some() {
+                    if_depth += 1;
+                } else if code == ".endif" {
+                    if_depth = if_depth.saturating_sub(1);
+                }
             }
             if let Some(m) = cur.as_mut() {
                 if code == ".endm" {
@@ -91,7 +102,9 @@ impl MacroTable {
                 if let Some((sym_raw, val_raw)) = rest.split_once(',') {
                     let sym = sym_raw.trim();
                     if is_plain_ident(sym) {
-                        self.symbols.insert(sym.to_string());
+                        if if_depth > 0 || !self.symbols.insert(sym.to_string()) {
+                            self.ambiguous.insert(sym.to_string());
+                        }
                         if let Some(v) = eval_const_i64(val_raw.trim(), &self.defines) {
                             self.defines.insert(sym.to_string(), v);
                         }
@@ -258,6 +271,9 @@ pub fn analyze_macro_call(
         }
         visits[pc] += 1;
 
+        if let Some(e) = &insns[pc].bad_imm {
+            return Err(format!("{at}: in macro `{display_name}`: {e}"));
+        }
         let mut state = in_states[pc].clone().unwrap();
         tracker.check_and_step(&insns[pc], &mut state, reaches_exit[pc])?;
 
@@ -660,6 +676,8 @@ struct ExpandedInsn {
     kind: InsnKind,
     reads: Vec<Origin>,
     write: Option<Origin>,
+    /// Set when an immediate operand does not fit the instruction's 32-bit slot.
+    bad_imm: Option<String>,
 }
 
 impl ExpandedInsn {
@@ -669,6 +687,7 @@ impl ExpandedInsn {
             kind,
             reads: Vec::new(),
             write: None,
+            bad_imm: None,
         }
     }
 }
@@ -968,7 +987,13 @@ fn expand_one_line(
     }
 
     // Primitive sBPF instruction
-    if let Some(insn) = parse_template_insn(mnemonic, rest, bindings, suffix) {
+    if let Some(mut insn) = parse_template_insn(mnemonic, rest, bindings, suffix) {
+        let ops: Vec<String> = split_operands(rest)
+            .iter()
+            .map(|op| subst_text(op.trim(), bindings, suffix))
+            .collect();
+        let ops: Vec<&str> = ops.iter().map(String::as_str).collect();
+        insn.bad_imm = imm_range_error(mnemonic, &ops, table);
         out.push(SeqItem::Insn(insn));
     }
 }
@@ -1080,7 +1105,12 @@ fn parse_template_insn(
         }
         _ => return None,
     };
-    Some(ExpandedInsn { kind, reads, write })
+    Some(ExpandedInsn {
+        kind,
+        reads,
+        write,
+        bad_imm: None,
+    })
 }
 
 fn fold_param_branch(op: BranchOp, lhs: Option<&Origin>, rhs: Option<&Origin>) -> Option<bool> {
@@ -1124,6 +1154,57 @@ fn extract_all_reg_uses(
     extract_reg_use(trimmed, bindings, suffix)
         .into_iter()
         .collect()
+}
+
+/// Error text if an immediate operand of a primitive instruction does not fit
+/// its encoding. Only `lddw` carries a 64-bit immediate; every other slot is
+/// 32 bits (sign-extended by 64-bit ops) and the assembler truncates silently,
+/// turning e.g. `mov64 r0, STD_ERR_INVALID_ARGUMENT` into `mov64 r0, 0`.
+pub fn imm_range_error(mnemonic: &str, ops: &[&str], table: &MacroTable) -> Option<String> {
+    let defines = &table.defines;
+    let m = mnemonic.to_ascii_lowercase();
+    if m == "lddw" || classify_insn(&m) == InsnEffect::Unknown {
+        return None;
+    }
+    let label_idx = if m == "ja" || m == "call" {
+        Some(0)
+    } else if is_cond_branch(&m) {
+        Some(2)
+    } else {
+        None
+    };
+    // 32-bit operations take any 32-bit pattern (`and32 r1, 0xffffffff`).
+    let max = if m.ends_with("32") || m == "stw" {
+        i64::from(u32::MAX)
+    } else {
+        i64::from(i32::MAX)
+    };
+    ops.iter().enumerate().find_map(|(i, op)| {
+        let op = op.trim();
+        // A redefined or conditional symbol has no single known value.
+        let ambiguous = op
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| table.ambiguous.contains(w));
+        if Some(i) == label_idx || parse_reg(op).is_some() || ambiguous {
+            return None;
+        }
+        // `[rN + disp]`: displacements are i16 and wrap just as silently.
+        if let Some(inner) = op.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let disp = inner.trim_start().trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            let v = eval_const_i64(&format!("0 {disp}"), defines)?;
+            return (!(i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v)).then(|| {
+                format!(
+                    "memory offset in `{op}` ({v}) does not fit the 16-bit displacement of `{mnemonic}` (the assembler would wrap it) — compute the pointer with `add64`"
+                )
+            });
+        }
+        let v = eval_const_i64(op, defines)?;
+        (!(i64::from(i32::MIN)..=max).contains(&v)).then(|| {
+            format!(
+                "immediate `{op}` ({v:#x}) does not fit the 32-bit operand of `{mnemonic}` (the assembler would truncate it) — load it with `lddw` into a register"
+            )
+        })
+    })
 }
 
 /// Classify a primitive sBPF instruction's write behavior on operand 0.

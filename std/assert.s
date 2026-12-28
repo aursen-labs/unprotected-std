@@ -16,6 +16,8 @@
 # into r0 in sBPF v3, saving 8 bytes over STD_FAIL's 16-byte lddw). Do NOT use
 # for 64-bit builtin STD_ERR_* constants (their high 32 bits would be dropped).
 .macro STD_FAIL32 err
+  .equ STD_FAIL32_CHK, 0x7fffffff / (\err)
+  .equ STD_FAIL32_CHK, 1 / STD_FAIL32_CHK
   mov32 r0, \err
   exit
 .endm

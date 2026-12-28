@@ -5,6 +5,32 @@ Notable changes to `unprotected-std`, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `DISPATCH8_CASE` entered handlers with the discriminator in `r0`, not the
+  documented `ix_data_len`, so a handler length check written against `r0`
+  always passed.
+- `STD_FAIL` is no longer narrowed to `STD_FAIL32` for a symbol that is
+  redefined or defined under `.if`: the narrowing used its last value in the
+  file and could emit `mov32 r0, 0`, a successful exit. `STD_FAIL32` itself now
+  fails the build for a code of `0` or above `0x7fffffff`.
+- Constants wider than 32 bits (large literals, `err.*` codes, string
+  immediates over 4 bytes) are rejected in every instruction but `lddw`,
+  including through macro arguments, where the assembler truncated them.
+- Memory offsets beyond the 16-bit sBPF displacement (`[acct.data.field]` past
+  ~32 KiB, a constant `[r7 + 40000]`) are rejected; they wrapped to an address
+  before the base pointer. A field access with an extra `+ disp` tail is not
+  checked.
+- `pda.seeds` rejects parenthesized and doubly-signed memory offsets, whose
+  signs it flipped or dropped.
+- `.frame` must be the first statement of its `.proc` and appear once; a later
+  one overlapped slots already handed out.
+- `//` and `;` comments are recognized like `#`, so a trailing one no longer
+  hides a macro argument from the aliasing lint.
+- Escrow example: `Take` rejects `taker_ata_b == maker_ata_b` (an SPL
+  self-transfer moves nothing) and treats `expected_deposit` as a minimum,
+  sweeping the live vault balance so a donation cannot block it.
+
 ## [0.1.2] - 2026-12-28
 
 ### Added
