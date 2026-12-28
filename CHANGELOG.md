@@ -23,7 +23,7 @@ Notable changes to `unprotected-std`, newest first. The format follows
   `i32::MIN..=u32::MAX` for `*32`, `stw`, and `hor64`; `lddw` is unrestricted;
   64-bit literals `>= 2^63` are reinterpreted as signed `i64`) and out-of-range
   16-bit signed memory displacements on every emitted instruction, including
-  struct offsets, `STD_FAIL32`, `pda.seeds` pointer arithmetic, and multi-load
+  code in imported `.use` modules, struct offsets, `STD_FAIL32`, `pda.seeds` pointer arithmetic, and multi-load
   macros such as `require.mem_eq32` and `std.memcpy32`.
 - `pda.seeds` passes parenthesized, doubly-signed (`+ -8`, `- -8`), and
   mixed-sign memory offsets directly to the assembler (`add64 tmp, 0 <tail>`)

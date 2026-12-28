@@ -3222,6 +3222,17 @@ entrypoint:
     }
 
     #[test]
+    fn out_of_range_immediate_in_imported_module_code_is_rejected() {
+        let load = modules(&[("helpers", "helper_fn:\n  mov64 r0, 0x200000000\n  exit\n")]);
+        let src = ".use helpers\nentrypoint:\n  call helper_fn\n  exit\n";
+        let err = expand_with_prelude(src, "p.inc", &load, &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("imported module") && err.contains("does not fit the 32-bit operand"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn post_lowering_checks_via_expand_with_prelude() {
         let std_defs = || BTreeMap::from([("SBPF_VERSION".to_string(), 3), ("ABI".to_string(), 1)]);
         let run = |pre: &str, body: &str, extra_defs: &[(&str, i64)]| {

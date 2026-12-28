@@ -1512,11 +1512,7 @@ impl AssemblyChecker {
             return Ok(());
         }
 
-        // Primitive instruction check (skipped for prelude).
-        if matches!(origin, SourceOrigin::Prelude) {
-            return Ok(());
-        }
-
+        // Primitive instruction check.
         let ops_owned: Vec<String> = split_operands(rest)
             .iter()
             .map(|op| match bindings {
@@ -1531,7 +1527,8 @@ impl AssemblyChecker {
                 SourceOrigin::InMacro { at, macro_name } => {
                     format!("{at}: in macro `{macro_name}`: {err}")
                 }
-                SourceOrigin::Prelude => unreachable!(),
+                // Code in a `.use`d module has no line in the user's source.
+                SourceOrigin::Prelude => format!("in an imported module, `{code}`: {err}"),
             });
         }
         Ok(())
