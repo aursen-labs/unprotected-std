@@ -1,5 +1,5 @@
 # Minimal SPL Token mock (Transfer disc 3, CloseAccount disc 9) deployed at
-# TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA in Mollusk escrow tests.
+# TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA in LiteSVM escrow tests.
 # Enforces authority signer, token owner match, mint match, balance checks,
 # and zero-balance requirement before close.
 
