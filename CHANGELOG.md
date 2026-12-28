@@ -5,6 +5,37 @@ Notable changes to `unprotected-std`, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+### Added
+
+- `DISPATCH_FROM` (`std.dispatch_from`) for non-zero base discriminators without
+  wasting a compare on unused leading tags. ([#19])
+- `STD_FAIL32` (`std.fail32`) for compact 16-byte `mov32` custom error exits. ([#19])
+- `STD_REQUIRE_PTR_NEQ` (`require.ptr_neq`) for 1-CU canonical account-pointer
+  distinctness checks under ABI v1 / SIMD-0449. ([#19])
+- `STD_CPI_META_FLAGS` (packed `u16` flags) and `STD_CPI_IX_IMM` (`stdw`
+  immediates) in `std.cpi`. ([#19])
+- `STD_RENT_MIN_BALANCE_FAST` (`sysvar.rent_min_balance_fast`) for compact
+  overflow-checked rent calculations on standard `1.0` (SIMD-0194) and `2.0`
+  (legacy) thresholds. ([#19])
+
+### Changed
+
+- `DISPATCH` and `DISPATCH8_BEGIN` preserve `ix_data_len` in `r0` into every
+  handler. ([#19])
+- `STD_ACCT_CLOSE` uses `STD_REQUIRE_PTR_NEQ`, saving 88 bytes and 2–11 CU per
+  close. ([#19])
+- `STD_SYS_TRANSFER`, `STD_SYS_TRANSFER_SIGNED`, `STD_SYS_CREATE_ACCOUNT`,
+  `STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND`, `STD_SYS_ALLOCATE`, and
+  `STD_SYS_ASSIGN` use packed meta flags, `stdw` immediates, and chained stack
+  frame pointers (-8..13 CU and -64..104 B per System CPI). ([#19])
+- `STD_PDA_REQUIRE_DERIVED` compares directly against `[r10 - STD_PDA_ADDR]`
+  without reconstructing a pointer register (-2 CU, -16 B). ([#19])
+- `pda.seeds` lowering folds multi-term constant offsets and elides zero-only
+  offsets. ([#19])
+- Replaced Mollusk with LiteSVM in integration tests. ([#18])
+
 ## [0.1.1] - 2026-12-27
 
 ### Changed
@@ -40,8 +71,11 @@ First usable release.
 
 Placeholder that reserved the crate name.
 
-[Unreleased]: https://github.com/aursen-labs/unprotected-std/compare/ed7769e...main
+[Unreleased]: https://github.com/aursen-labs/unprotected-std/compare/v0.1.2...main
+[0.1.2]: https://crates.io/crates/unprotected-std/0.1.2
 [0.1.1]: https://crates.io/crates/unprotected-std/0.1.1
 [0.1.0]: https://crates.io/crates/unprotected-std/0.1.0
 [0.0.0]: https://crates.io/crates/unprotected-std/0.0.0
+[#19]: https://github.com/aursen-labs/unprotected-std/pull/19
+[#18]: https://github.com/aursen-labs/unprotected-std/pull/18
 [#15]: https://github.com/aursen-labs/unprotected-std/pull/15

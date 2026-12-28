@@ -3614,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "unprotected-std"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agave-feature-set",
  "litesvm",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "unprotected-std-idl"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "unreachable"
