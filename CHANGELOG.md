@@ -5,6 +5,34 @@ Notable changes to `unprotected-std`, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `DISPATCH8_CASE` entered handlers with the discriminator in `r0`, not the
+  documented `ix_data_len`, so a handler length check written against `r0`
+  always passed. It now uses `r9` as scratch instead, at no extra CU: do not
+  keep a value in `r9` across the dispatch.
+- `STD_FAIL` is no longer narrowed to `STD_FAIL32` for a symbol that is
+  redefined, defined under `.if`, or assigned inside a macro: the narrowing used
+  a static value and could emit `mov32 r0, 0`, a successful exit. Single-definition
+  small positive constants (including config defines) still narrow to
+  `STD_FAIL32`.
+- Immediates and memory displacements that do not fit their instruction are now
+  build errors instead of being silently truncated by the assembler: outside
+  signed `i32` for 64-bit ops, outside 32 bits for `*32`, `stw` and `hor64`,
+  outside signed `i16` for displacements. The check runs after macros, `.irp`,
+  `.rept` and `.if` are expanded, on the value each constant has at that point,
+  and covers imported `.use` modules but not plain `.include`d files.
+- `pda.seeds` keeps the signs of parenthesized and doubly-signed offsets
+  (`[r10 - (40 - 8)]`, `[r10 - -8]`).
+- Each `.proc` may contain at most one active `.frame`, and no active `.frame`
+  may follow an earlier active `STD_STACK_ALLOC` in the same `.proc` (ordinary
+  instructions before `.frame` and `.if`/`.else` `.frame` arms are allowed).
+- `//` and `;` comments are recognized like `#`, so a trailing one no longer
+  hides a macro argument from the aliasing lint.
+- Escrow example: `Take` rejects `taker_ata_b == maker_ata_b` (an SPL
+  self-transfer moves nothing) and treats `expected_deposit` as a minimum,
+  sweeping the live vault balance so a donation cannot block it.
+
 ## [0.1.2] - 2026-12-28
 
 ### Added

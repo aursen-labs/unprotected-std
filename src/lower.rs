@@ -10,7 +10,8 @@ use {
         find_builtin_module, is_use,
         safety::{
             InsnEffect, MacroTable, analyze_macro_call, classify_insn, is_cond_branch,
-            is_plain_ident as is_ident, parse_reg, split_mnemonic, split_operands, strip_keyword,
+            is_plain_ident as is_ident, match_directive, parse_reg, split_mem_head, split_mnemonic,
+            split_operands, strip_keyword,
         },
         split_list, strip_comment,
     },
@@ -195,6 +196,7 @@ enum BlockState {
     },
     InFrame {
         start_line: usize,
+        seen_slots: BTreeSet<String>,
     },
 }
 
@@ -262,7 +264,7 @@ pub fn lower_and_check(src: &str, macros: &MacroTable) -> Result<Lowered, String
                 "<input>:{start_line}: unclosed `.accounts {name}` (missing `.end`)"
             ));
         }
-        BlockState::InFrame { start_line } => {
+        BlockState::InFrame { start_line, .. } => {
             return Err(format!(
                 "<input>:{start_line}: unclosed `.frame` (missing `.end`)"
             ));
@@ -296,6 +298,9 @@ impl Lowerer<'_> {
         let t = tok.trim();
         let val = if let Ok(v) = parse_u64_lit(t) {
             Some(v)
+        } else if self.macros.ambiguous.contains(t) {
+            // Redefined or conditional: the value at this line is unknown.
+            None
         } else {
             self.macros
                 .defines
@@ -386,6 +391,7 @@ impl Lowerer<'_> {
             }
             self.block = BlockState::InFrame {
                 start_line: line_no,
+                seen_slots: BTreeSet::new(),
             };
             return Ok(format!("{indent}STD_STACK_RESET"));
         }
@@ -678,10 +684,10 @@ impl Lowerer<'_> {
                 });
                 Ok(format!("{indent}.equ {sym}, {off}"))
             }
-            BlockState::InFrame { .. } => {
+            BlockState::InFrame { seen_slots, .. } => {
                 let (slot_name, type_str) = parse_name_and_type(trimmed)
                     .ok_or_else(|| format!("{at}: invalid `.frame` slot `{trimmed}`"))?;
-                if self.proc_state.frame.contains_key(slot_name) {
+                if !seen_slots.insert(slot_name.to_string()) {
                     return Err(format!(
                         "{at}: duplicate `.frame` slot `{slot_name}` in `.proc {}`",
                         self.proc_state.proc_name
@@ -1909,15 +1915,6 @@ fn le_u64(bytes: &[u8]) -> u64 {
         .fold(0, |val, &b| (val << 8) | u64::from(b))
 }
 
-fn split_mem_head(inner: &str) -> (&str, &str) {
-    for (i, c) in inner.char_indices() {
-        if c == '+' || c == '-' || c.is_whitespace() {
-            return (&inner[..i], &inner[i..]);
-        }
-    }
-    (inner, "")
-}
-
 fn split_inline_label(trimmed: &str) -> (Option<&str>, &str) {
     if let Some((lhs, rhs)) = trimmed.split_once(':') {
         let lbl = lhs.trim();
@@ -1950,18 +1947,6 @@ fn parse_bindable_reg(reg_str: &str, at: &str) -> Result<u8, String> {
         _ => Err(format!(
             "{at}: invalid register `{reg_str}` (expected r0..r9)"
         )),
-    }
-}
-
-/// Match a directive keyword whether followed by whitespace+args or standing bare.
-fn match_directive<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
-    let rest = code.strip_prefix(kw)?;
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
     }
 }
 
@@ -2541,49 +2526,31 @@ fn emit_seed_from_mem(
     }
 
     let tail = tail.trim();
-    let mut terms: Vec<(char, &str)> = Vec::new();
-    let mut rest = tail;
-    while !rest.is_empty() {
-        let (sign, after_sign) = if let Some(r) = rest.strip_prefix('+') {
-            ('+', r.trim_start())
-        } else if let Some(r) = rest.strip_prefix('-') {
-            ('-', r.trim_start())
-        } else {
-            return Err(format!(
-                "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
-            ));
-        };
-        let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
-        let term = after_sign[..next_op].trim();
-        if !term.is_empty() && term != "0" {
-            terms.push((sign, term));
-        }
-        rest = after_sign[next_op..].trim_start();
-    }
-
-    if terms.is_empty() {
-        out.push_str(&format!(
-            "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
-            seed_off + 8
+    if !tail.is_empty() && (!tail.starts_with(['+', '-']) || tail[1..].trim().is_empty()) {
+        return Err(format!(
+            "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
         ));
-        return Ok(());
     }
 
-    out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n"));
-    if terms.iter().all(|(s, _)| *s == '+') {
-        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-        out.push_str(&format!("  add64 \\_tmp, {}\n", expr.join(" + ")));
-    } else if terms.iter().all(|(s, _)| *s == '-') {
-        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-        out.push_str(&format!("  sub64 \\_tmp, {}\n", expr.join(" + ")));
+    // The assembler evaluates the offset, so signs and parentheses keep their meaning.
+    let is_zero = tail
+        .split(['+', '-'])
+        .all(|term| matches!(term.trim(), "" | "0"));
+    let ptr = if is_zero {
+        format!("r{base_reg}")
     } else {
-        for (sign, term) in terms {
-            let op = if sign == '+' { "add64" } else { "sub64" };
-            out.push_str(&format!("  {op} \\_tmp, {term}\n"));
-        }
-    }
+        let (op, offset) = match tail.split_at(1) {
+            ("+", offset) => ("add64", offset.trim().to_string()),
+            ("-", term) if !term.contains(['+', '-']) => ("sub64", term.trim().to_string()),
+            _ => ("add64", format!("0 {tail}")),
+        };
+        out.push_str(&format!(
+            "  mov64 \\_tmp, r{base_reg}\n  {op} \\_tmp, {offset}\n"
+        ));
+        "\\_tmp".to_string()
+    };
     out.push_str(&format!(
-        "  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
+        "  stxdw [\\_seeds + {seed_off}], {ptr}\n  stdw [\\_seeds + {}], {len}\n",
         seed_off + 8
     ));
     Ok(())

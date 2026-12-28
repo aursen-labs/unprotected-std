@@ -81,7 +81,8 @@ dispatch_from_invalid_\@:
 # Eight-byte discriminator dispatch (Anchor / Codama style) with O(1) SIMD-0449
 # decode. Verifies ix_data_len >= 8, populates r0=ix_data_len, r3=account_table,
 # and r5=program_id, and loads the u64 discriminator into r4. Each DISPATCH8_CASE
-# uses r0 as scratch so r3 and r5 survive into the selected handler.
+# clobbers r9 as scratch, so r0, r3 and r5 survive into the selected handler:
+# do not keep a value in r9 across the dispatch.
 .macro DISPATCH8_BEGIN
   ldxdw r0, [r2 - 8]
   jge r0, 8, dispatch8_len_ok_\@
@@ -96,8 +97,8 @@ dispatch8_len_ok_\@:
 .endm
 
 .macro DISPATCH8_CASE disc, target
-  lddw r0, \disc
-  jeq r4, r0, \target
+  lddw r9, \disc
+  jeq r4, r9, \target
 .endm
 
 .macro DISPATCH8_END

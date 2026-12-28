@@ -49,6 +49,12 @@ pub fn expand(
     macro_table.ingest(&imported_prelude);
     macro_table.ingest(src);
     let lowered = lower::lower_and_check(src, &macro_table)?;
+    safety::check_assembly(
+        defines,
+        &[&imported_prelude, &lowered.generated_prelude],
+        &lowered.source,
+        src,
+    )?;
 
     let mut expander = Expander::new(load, defines);
     expander.emit_defines();
@@ -121,12 +127,16 @@ pub fn expand_with_prelude(
         expander.expand_use(trimmed, &at, None, &extra, true)?;
     }
 
-    let mut macro_table = safety::MacroTable::with_defines(defines);
+    // `expander.out` already begins with the emitted `.equ` config defines;
+    // seeding `MacroTable` with `defines` again would mark every config define
+    // as redefined (`ambiguous`).
+    let mut macro_table = safety::MacroTable::default();
     macro_table.ingest(&expander.out);
     macro_table.ingest(&body);
     let lowered = lower::lower_and_check(&body, &macro_table)?;
     let mut body = lowered.source;
     expander.out.push_str(&lowered.generated_prelude);
+    safety::check_assembly(defines, &[&expander.out], &body, src)?;
 
     if !has_use {
         let needs_prelude =
@@ -602,10 +612,13 @@ enum Def {
     Label,
 }
 
-/// Strip `# ...` comment from a line, respecting double-quoted strings.
+/// Strip a `# ...`, `// ...` or `; ...` comment (the three forms the assembler
+/// accepts) from a line, respecting double-quoted strings and the `;` inside
+/// `[u8; N]` field types.
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
+    let mut depth = 0usize;
     for (i, c) in line.char_indices() {
         if in_str {
             if escaped {
@@ -617,7 +630,14 @@ fn strip_comment(line: &str) -> &str {
             }
         } else if c == '"' {
             in_str = true;
-        } else if c == '#' {
+        } else if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth = depth.saturating_sub(1);
+        } else if c == '#'
+            || (c == ';' && depth == 0)
+            || (c == '/' && line[i + 1..].starts_with('/'))
+        {
             return &line[..i];
         }
     }
@@ -799,7 +819,7 @@ fn split_items(src: &str) -> Vec<Item> {
             (None, None) => {
                 pending.push_str(line);
                 pending.push('\n');
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if !strip_comment(trimmed).is_empty() {
                     items.push(Item::unnamed(std::mem::take(&mut pending), pending_start));
                 }
             }
@@ -884,7 +904,7 @@ fn split_list(list: &str) -> Vec<&str> {
 /// `.use a.b : x, y` -> `("a.b", Some(["x", "y"]))`.
 fn parse_use(trimmed: &str) -> Option<(&str, Option<Vec<&str>>)> {
     let rest = trimmed.strip_prefix(".use")?;
-    let rest = rest.split('#').next()?;
+    let rest = strip_comment(rest);
     let (module, imports) = match rest.split_once(':') {
         Some((module, names)) => {
             let names = split_list(names);
@@ -3074,5 +3094,360 @@ entrypoint:
         assert!(out.contains("STD_FAIL32 ERR_CUSTOM"), "{out}");
         assert!(out.contains("STD_FAIL32 99"), "{out}");
         assert!(out.contains("STD_FAIL STD_ERR_INVALID_ARGUMENT"), "{out}");
+    }
+
+    #[test]
+    fn immediates_wider_than_32_bits_are_rejected_outside_lddw() {
+        let expand_err = |body: &str| {
+            let src = format!(".use std.lib\n.proc ix\n{body}  exit\n");
+            expand(&src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err()
+        };
+        // Primitive instruction: builtin error codes are `n << 32`.
+        let err = expand_err("  mov64 r0, err.invalid_argument\n");
+        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
+        // String immediate longer than 4 bytes.
+        let err = expand_err("  jeq r2, \"escrow\", done\ndone:\n");
+        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
+        // Literal passed through a macro into a 32-bit slot.
+        let err = expand_err("  math.min r6, 3000000000\n");
+        assert!(err.contains("math.min"), "{err}");
+        let err = expand_err("  std.fail32 err.invalid_argument\n");
+        assert!(err.contains("std.fail32"), "{err}");
+
+        let err = expand_err("  ldxdw r0, [r7 + 40000]\n");
+        assert!(err.contains("16-bit displacement"), "{err}");
+
+        // `lddw`, 32-bit patterns on 32-bit ops, and negatives stay legal.
+        let ok = "\
+.use std.lib
+.proc ix
+  lddw r1, \"escrow\"
+  lddw r0, err.invalid_argument
+  and32 r1, 0xffffffff
+  and64 r3, -8
+  math.min r6, 2000000000
+  exit
+";
+        expand(ok, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn std_fail_is_not_narrowed_for_redefined_or_conditional_symbols() {
+        let src = "\
+.use std.assert
+.equ ERR_A, 0x300000000
+.if ABI == 1
+.equ ERR_B, 0x300000000
+.else
+.equ ERR_B, 3
+.endif
+.proc ix
+  std.fail ERR_A
+  std.fail ERR_B
+.equ ERR_A, 3
+";
+        let defines = BTreeMap::from([("ABI".to_string(), 1)]);
+        let out = expand(src, &crate::modules(vec![]), &defines).unwrap();
+        assert!(out.contains("STD_FAIL ERR_A"), "{out}");
+        assert!(out.contains("STD_FAIL ERR_B"), "{out}");
+    }
+
+    #[test]
+    fn struct_field_beyond_i16_displacement_is_rejected() {
+        let src = "\
+.use std.lib
+.struct Big
+  disc: u8
+  buf: [u8; 40000]
+  authority: pubkey
+.end
+.accounts Accts
+  state Big
+.end
+.proc ix, Accts
+  acct.load accts, state=r7
+  ldxb r0, [state.data.disc]
+  ldxdw r0, [state.data.authority]
+  exit
+";
+        let err = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("Big__authority") && err.contains("16-bit displacement"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn frame_placement_and_pda_seed_offset_expressions() {
+        let two_frames = "\
+.use std.lib
+.proc ix
+  .frame
+    a: u64
+  .end
+  .frame
+    b: u64
+  .end
+  exit
+";
+        let err = expand(two_frames, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("already has a `.frame`"), "{err}");
+
+        let late_frame = "\
+.use std.lib
+.proc ix
+  sysvar.clock CLK
+  .frame
+    a: u64
+  .end
+  exit
+";
+        let err = expand(late_frame, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("earlier stack allocation"), "{err}");
+
+        // The assembler evaluates offsets, so signs are preserved.
+        for (tail, offset) in [
+            ("- (40 - 8)", "0 - (40 - 8)"),
+            ("- -8", "0 - -8"),
+            ("+ -8", "-8"),
+            ("+ 8 - 16", "8 - 16"),
+        ] {
+            let seeds = format!(
+                ".use std.lib\n.proc ix\n  pda.seeds seeds=r1, stage=r2, r0, [r10 {tail}]:8\n  exit\n"
+            );
+            let out = expand(&seeds, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+            assert!(out.contains(&format!("add64 \\_tmp, {offset}\n")), "{out}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_immediate_in_imported_module_code_is_rejected() {
+        let load = modules(&[("helpers", "helper_fn:\n  mov64 r0, 0x200000000\n  exit\n")]);
+        let src = ".use helpers\nentrypoint:\n  call helper_fn\n  exit\n";
+        let err = expand_with_prelude(src, "p.inc", &load, &BTreeMap::new()).unwrap_err();
+        assert!(
+            err.contains("imported module") && err.contains("does not fit the 32-bit operand"),
+            "{err}"
+        );
+    }
+
+    /// Expand `body` in a `.proc` the way the CLI does, `pre` coming before it.
+    fn cli_expand(pre: &str, body: &str, extra_defs: &[(&str, i64)]) -> Result<Expanded> {
+        let defs = [("SBPF_VERSION", 3), ("ABI", 1)]
+            .iter()
+            .chain(extra_defs)
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect();
+        let src =
+            format!(".use std.lib\n{pre}.globl entrypoint\nentrypoint:\n.proc ix\n{body}  exit\n");
+        expand_with_prelude(&src, "_prelude.inc", &crate::modules(vec![]), &defs)
+    }
+
+    #[track_caller]
+    fn assert_cli_rejects(pre: &str, body: &str, defs: &[(&str, i64)], want: &str) {
+        let err = cli_expand(pre, body, defs).unwrap_err();
+        assert!(err.contains(want), "for `{pre}{body}`: {err}");
+    }
+
+    const WIDE_IMM: &str = "does not fit the 32-bit operand";
+    const WIDE_DISP: &str = "16-bit displacement";
+
+    #[test]
+    fn std_fail32_takes_registers_and_defines_no_symbol() {
+        let exp = cli_expand(
+            ".equ STD_FAIL32_CHK, 42\n",
+            "  std.fail32 1\n  std.fail32 r6\n  mov64 r0, STD_FAIL32_CHK\n",
+            &[],
+        )
+        .unwrap();
+        assert!(!exp.prelude.contains("STD_FAIL32_CHK"), "{}", exp.prelude);
+        assert_cli_rejects("", "  std.fail32 err.invalid_argument\n", &[], "std.fail32");
+    }
+
+    #[test]
+    fn displacement_is_checked_per_emitted_load() {
+        let layout = |pad: u32| {
+            format!(
+                ".struct St\n  pad: [u8; {pad}]\n  key: pubkey\n.end\n.accounts Accts\n  st St\n.end\n"
+            )
+        };
+        // A single load at 32760 or 32748 fits.
+        for pad in [32672, 32660] {
+            cli_expand(
+                &layout(pad),
+                "  .let st = r7 : Account<St>\n  ldxdw r1, [st.data.key]\n",
+                &[],
+            )
+            .unwrap();
+        }
+        // A 32-byte compare at 32760 overflows on its +8 load.
+        assert_cli_rejects(
+            &layout(32672),
+            "  .let st = r7 : Account<St>\n  require.mem_eq32 st.data.key, st.key, 9, r1\n",
+            &[],
+            WIDE_DISP,
+        );
+    }
+
+    #[test]
+    fn struct_offsets_are_checked_in_every_form() {
+        let big = ".struct Big\n  buf: [u8; 40000]\n  authority: pubkey\n  n: u64\n.end\n";
+        for (extra_pre, body) in [
+            ("", "  .let s = r7 : Big\n  stxdw [s.n], r1\n"),
+            ("", "  ldxdw r0, [r7 + Big.authority]\n"),
+            ("", "  ldxdw r0, [r7 + Big.size]\n"),
+            (".equ OFF, Big.size\n", "  ldxdw r0, [r7 + OFF]\n"),
+            ("", "  std.memcpy32 r8, 0, r7, Big.authority, r0\n"),
+        ] {
+            assert_cli_rejects(&format!("{big}{extra_pre}"), body, &[], WIDE_DISP);
+        }
+        cli_expand(big, "  add64 r7, Big.size\n", &[]).unwrap();
+
+        // `pda.seeds` adds the offset to a pointer, so far fields are reachable.
+        let accounts = format!("{big}.accounts Accts\n  st Big\n.end\n");
+        for seed in ["st.data.authority", "[st.data.authority]"] {
+            let body = format!(
+                "  .let st = r7 : Account<Big>\n  pda.seeds seeds=r1, stage=r2, r0, {seed}\n"
+            );
+            cli_expand(&accounts, &body, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn pda_seed_offsets_are_checked_as_32_bit_immediates() {
+        for seed in ["[r7 + 3000000000]:8", "[r7 + 2000000000 + 2000000000]:8"] {
+            let body = format!("  pda.seeds seeds=r1, stage=r2, r0, {seed}\n");
+            assert_cli_rejects("", &body, &[], "pda.seeds");
+        }
+        cli_expand(
+            "",
+            "  pda.seeds seeds=r1, stage=r2, r0, [r10 + -8]:8\n",
+            &[],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn immediate_range_depends_on_the_instruction() {
+        // Sign-extended to -1 on 64-bit ops, so the message suggests that.
+        let err = cli_expand("", "  mov64 r0, 0xffffffff\n", &[]).unwrap_err();
+        assert!(err.contains(WIDE_IMM) && err.contains("-1"), "{err}");
+        cli_expand("", "  hor64 r1, 0xdeadbeef\n", &[]).unwrap();
+        assert_cli_rejects("", "  hor64 r1, 0x100000000\n", &[], WIDE_IMM);
+
+        // Hex literals from 2^63 up are negative `i64`s.
+        cli_expand("", "  and64 r3, 0xfffffffffffffff8\n", &[]).unwrap();
+        for (body, want) in [
+            ("  jeq r4, 0xafaf6d1f0d989bed, d\nd:\n", WIDE_IMM),
+            ("  require.eq r4, 0xafaf6d1f0d989bed, 9\n", "require.eq"),
+            ("  ldxdw r0, [r7 + 0xffffffffffff0008]\n", WIDE_DISP),
+        ] {
+            assert_cli_rejects("", body, &[], want);
+        }
+    }
+
+    #[test]
+    fn frame_may_follow_non_allocating_code() {
+        for body in [
+            "  mov64 r6, 42\n  .frame\n    saved: u64\n  .end\n  stxdw [sp.saved], r6\n",
+            "  .if ABI == 1\n  .frame\n    a: u64\n  .end\n  .else\n  .frame\n    b: u64\n  .end\n  .endif\n  mov64 r0, 3\n",
+            // A slot allocated before the `.proc` is released by its `.frame`.
+            "  .endproc\n  sysvar.clock PRE_CLK\n.proc iy\n  .frame\n    a: u64\n  .end\n  stxdw [sp.a], r6\n",
+        ] {
+            cli_expand("", body, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn equ_aliases_are_resolved() {
+        let my_err = ".equ MY_ERR, err.invalid_argument\n";
+        assert_cli_rejects(my_err, "  mov64 r0, MY_ERR\n", &[], WIDE_IMM);
+        assert_cli_rejects(
+            ".equ TAG, \"escrow\"\n",
+            "  jeq r2, TAG, d\nd:\n",
+            &[],
+            WIDE_IMM,
+        );
+        let exp = cli_expand(my_err, "  std.fail MY_ERR\n", &[]).unwrap();
+        assert!(exp.source.contains("STD_FAIL MY_ERR"), "{}", exp.source);
+    }
+
+    #[test]
+    fn config_defines_are_checked_and_still_narrow_std_fail() {
+        let big = [("BIG", 0x2_0000_0000)];
+        assert_cli_rejects("", "  mov64 r0, BIG\n", &big, WIDE_IMM);
+        assert_cli_rejects("", "  math.min r6, BIG\n", &big, "math.min");
+        assert_cli_rejects("", "  ldxdw r0, [r7 + OFF]\n", &[("OFF", 40000)], WIDE_DISP);
+        let exp = cli_expand("", "  std.fail MYERR\n", &[("MYERR", 42)]).unwrap();
+        assert!(exp.source.contains("STD_FAIL32 MYERR"), "{}", exp.source);
+    }
+
+    #[test]
+    fn constants_take_the_value_live_at_each_instruction() {
+        for pre in [
+            ".if ABI == 1\n.equ BIGC, 0x200000000\n.endif\n",
+            ".equ BIGC, 0x200000000\n.equ BIGC, 0x300000000\n",
+        ] {
+            assert_cli_rejects(pre, "  mov64 r0, BIGC\n", &[], WIDE_IMM);
+        }
+        assert_cli_rejects(
+            ".macro M v\n.equ TMPV, \\v\nmov64 r0, TMPV\n.endm\n",
+            "  M 0x200000000\n",
+            &[],
+            "in macro `M`",
+        );
+        for (pre, body) in [
+            (
+                ".equ LIM, 3000000000\n.macro SETLIM\n.equ LIM, 5\n.endm\n",
+                "  SETLIM\n  mov64 r0, LIM\n",
+            ),
+            // Inactive arms are not assembled.
+            (
+                ".equ BIGC, 0x100000000\n",
+                "  .if 0\n  mov64 r0, BIGC\n  .endif\n  mov64 r0, 7\n",
+            ),
+        ] {
+            cli_expand(pre, body, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn loops_are_expanded_like_the_assembler_does() {
+        let irp = ".macro M a, b\n.irp v, \\a, \\b\nmov64 r0, \\v\n.endr\n.endm\n";
+        for (pre, body) in [
+            (irp, "  M 1, 0x200000000\n"),
+            (
+                ".equ X, 0x7fffffe0\n",
+                "  .rept 8\n  .equ X, X + 16\n  .endr\n  mov64 r0, X\n",
+            ),
+            (
+                "",
+                "  .irp v, 1, 0x200000000\n  .rept 1\n  mov64 r1, 0\n  .endr\n  mov64 r0, \\v\n  .endr\n",
+            ),
+        ] {
+            assert_cli_rejects(pre, body, &[], WIDE_IMM);
+        }
+        let falling = ".equ X, 0x80000010\n";
+        let body = "  .rept 8\n  .equ X, X - 16\n  .endr\n  mov64 r0, X\n";
+        cli_expand(falling, body, &[]).unwrap();
+    }
+
+    #[test]
+    fn trailing_slash_and_semicolon_comments_do_not_hide_aliasing() {
+        assert_eq!(strip_comment("mov64 r0, 1 // x"), "mov64 r0, 1 ");
+        assert_eq!(strip_comment("mov64 r0, 1 ; x"), "mov64 r0, 1 ");
+        assert_eq!(strip_comment("  buf: [u8; 4] # x"), "  buf: [u8; 4] ");
+        assert_eq!(strip_comment(".ascii \"a;//b\""), ".ascii \"a;//b\"");
+
+        for comment in ["// tmp", "; tmp"] {
+            let src = format!(
+                ".use std.lib\n.proc ix\n  require.owner r6, r5, err.illegal_owner, r0 {comment}\n  exit\n"
+            );
+            let plain =
+                ".use std.lib\n.proc ix\n  require.owner r6, r5, err.illegal_owner, r0\n  exit\n";
+            let want = expand(plain, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+            let got = expand(&src, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
+            assert_eq!(got, want);
+        }
     }
 }

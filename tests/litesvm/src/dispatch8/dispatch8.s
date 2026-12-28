@@ -22,7 +22,7 @@ ix_alpha:
 
 ix_beta:
   STD_STACK_ALLOC OUT_B, 8
-  stb [r10 - OUT_B], 0xbb
+  stxb [r10 - OUT_B], r0             # handler ABI: r0 = ix_data_len
   mov64 r6, r10
   sub64 r6, OUT_B
   STD_SET_RETURN_DATA r6, 1
