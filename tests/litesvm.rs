@@ -2709,7 +2709,7 @@ fn stdlib_dispatch_from_ptr_neq_fail32_and_rent_fast() {
 
 .globl entrypoint
 entrypoint:
-  DISPATCH_FROM 1, ix_check_len_and_ptr, ix_rent_fast, ix_fail32
+  DISPATCH_FROM 1, ix_check_len_and_ptr, ix_rent_fast, ix_fail32, ix_close_zero
 
 # 1: Verifies r0 == ix_data_len from DISPATCH_FROM and require.ptr_neq a, b
 .proc ix_check_len_and_ptr, TwoAccts
@@ -2720,13 +2720,17 @@ entrypoint:
   mov64 r0, 0
   exit
 
-# 2: Computes STD_RENT_MIN_BALANCE_FAST for space=u64 at [r2+1] and returns via set_return_data
+# 2: Computes STD_RENT_MIN_BALANCE_FAST for space=u64 at [r2+1] (optional rate override at [r2+9])
 .proc ix_rent_fast, TwoAccts
-  require.eq r0, 9, err.invalid_instruction_data
   ldxdw r6, [r2 + 1]
   STD_STACK_RESET
   STD_STACK_ALLOC RENT_OUT, 8
   sysvar.rent RENT_SLOT
+  ldxdw r0, [r2 - 8]
+  jne r0, 17, ix_rent_fast_run
+  ldxdw r3, [r2 + 9]
+  stxdw [r10 - RENT_SLOT + RENT_LAMPORTS_PER_BYTE], r3
+ix_rent_fast_run:
   sysvar.rent_min_balance_fast r7, r6, RENT_SLOT, err.arithmetic_overflow
   stxdw [r10 - RENT_OUT], r7
   mov64 r1, r10
@@ -2739,6 +2743,14 @@ entrypoint:
 # 3: Exits with compact 16-byte STD_FAIL32 custom error 42
 .proc ix_fail32, TwoAccts
   std.fail32 42
+
+# 4: Closes account a into b with in-instruction data zeroing (STD_ACCT_CLOSE_ZERO)
+.proc ix_close_zero, TwoAccts
+  acct.load accts, a=r6, b=r7
+  acct.close_zero a, b, err.invalid_argument
+  # Verify raw buffer byte 0 was zeroed before instruction exit
+  ldxb r0, [a + ACCT_DATA + 0]
+  exit
 "#;
 
     let dir = env::temp_dir().join(format!("unprotected-std-opt-exec-{}", std::process::id()));
@@ -2790,11 +2802,8 @@ entrypoint:
     let r1_dup = run(&svm, &ix_with(vec![1, 2, 3, 4, 5], acct_a, acct_a), &[]);
     assert_eq!(r1_dup.program_result, Err(ProgramError::InvalidArgument));
 
-    // Tag 2: STD_RENT_MIN_BALANCE_FAST matches Rent::minimum_balance on 2.0 and 1.0, rejects 1.5
-    let space = 165u64;
-    let mut rent_ix_data = vec![2u8];
-    rent_ix_data.extend_from_slice(&space.to_le_bytes());
-
+    // Tag 2: STD_RENT_MIN_BALANCE_FAST matches Rent::minimum_balance on 2.0 and 1.0,
+    // rejects 1.5, rejects space > 10 MiB, and rejects overflowing lamports_per_byte.
     let mut svm_rent = svm.clone();
     let mut rent = svm_rent.get_sysvar::<Rent>();
     for threshold in [2.0_f64, 1.0_f64] {
@@ -2803,24 +2812,60 @@ entrypoint:
             rent.exemption_threshold = threshold.to_le_bytes();
             svm_rent.set_sysvar(&rent);
         }
-        let r2 = run(
-            &svm_rent,
-            &ix_with(rent_ix_data.clone(), acct_a, acct_b),
-            &[],
-        );
-        assert_eq!(r2.program_result, Ok(()), "{:?}", r2.logs);
+        for space in [0u64, 165, 10_485_760] {
+            let mut rent_ix_data = vec![2u8];
+            rent_ix_data.extend_from_slice(&space.to_le_bytes());
+            let r2 = run(&svm_rent, &ix_with(rent_ix_data, acct_a, acct_b), &[]);
+            assert_eq!(r2.program_result, Ok(()), "{:?}", r2.logs);
+            assert_eq!(
+                read_u64_le(&r2.return_data, 0),
+                rent.minimum_balance(space as usize)
+            );
+        }
+        // Space > 10 MiB rejected
+        let mut big_space = vec![2u8];
+        big_space.extend_from_slice(&10_485_761u64.to_le_bytes());
+        let r2_big = run(&svm_rent, &ix_with(big_space, acct_a, acct_b), &[]);
+        assert_eq!(r2_big.program_result, Err(ProgramError::ArithmeticOverflow));
+    }
+
+    // Overflowing lamports_per_byte rejected on both 2.0 and 1.0 (injected into
+    // the stack Rent slot so LiteSVM's own host rent check doesn't panic first).
+    for (threshold, ok_rate, bad_rate) in [
+        (2.0_f64, 879_598_564_933u64, 879_598_564_934u64),
+        (1.0_f64, 1_759_197_129_867u64, 1_759_197_129_868u64),
+    ] {
+        let mut rent_t = svm.get_sysvar::<Rent>();
+        #[allow(deprecated)]
+        {
+            rent_t.exemption_threshold = threshold.to_le_bytes();
+            svm_rent.set_sysvar(&rent_t);
+        }
+        let mut ok_ix = vec![2u8];
+        ok_ix.extend_from_slice(&10_485_760u64.to_le_bytes());
+        ok_ix.extend_from_slice(&ok_rate.to_le_bytes());
+        let res_ok = run(&svm_rent, &ix_with(ok_ix, acct_a, acct_b), &[]);
+        assert_eq!(res_ok.program_result, Ok(()), "{:?}", res_ok.logs);
+
+        let mut bad_ix = vec![2u8];
+        bad_ix.extend_from_slice(&165u64.to_le_bytes());
+        bad_ix.extend_from_slice(&bad_rate.to_le_bytes());
+        let res_bad = run(&svm_rent, &ix_with(bad_ix, acct_a, acct_b), &[]);
         assert_eq!(
-            read_u64_le(&r2.return_data, 0),
-            rent.minimum_balance(space as usize)
+            res_bad.program_result,
+            Err(ProgramError::ArithmeticOverflow)
         );
     }
 
     #[allow(deprecated)]
     {
+        rent = svm.get_sysvar::<Rent>();
         rent.exemption_threshold = 1.5_f64.to_le_bytes();
         svm_rent.set_sysvar(&rent);
     }
-    let r2_exotic = run(&svm_rent, &ix_with(rent_ix_data, acct_a, acct_b), &[]);
+    let mut exotic_ix_data = vec![2u8];
+    exotic_ix_data.extend_from_slice(&165u64.to_le_bytes());
+    let r2_exotic = run(&svm_rent, &ix_with(exotic_ix_data, acct_a, acct_b), &[]);
     assert_eq!(
         r2_exotic.program_result,
         Err(ProgramError::ArithmeticOverflow)
@@ -2829,4 +2874,33 @@ entrypoint:
     // Tag 3: STD_FAIL32 returns ProgramError::Custom(42)
     let r3 = run(&svm, &ix_with(vec![3], acct_a, acct_b), &[]);
     assert_eq!(r3.program_result, Err(ProgramError::Custom(42)));
+
+    // Tag 4: STD_ACCT_CLOSE_ZERO drains lamports and zeroes data buffer in-instruction
+    let close_ix = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(acct_a, false),
+            AccountMeta::new(acct_b, false),
+        ],
+        data: vec![4],
+    };
+    let r4 = run(
+        &svm,
+        &close_ix,
+        &[
+            (
+                acct_a,
+                Account {
+                    lamports: 2_000_000,
+                    data: vec![0x5a; 32],
+                    owner: PROGRAM_ID,
+                    ..Account::default()
+                },
+            ),
+            (acct_b, wallet(1_000_000)),
+        ],
+    );
+    assert_eq!(r4.program_result, Ok(()), "{:?}", r4.logs);
+    assert_eq!(r4.get_account(&acct_b).unwrap().lamports, 3_000_000);
+    assert_eq!(r4.get_account(&acct_a).map(|a| a.lamports).unwrap_or(0), 0);
 }

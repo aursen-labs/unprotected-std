@@ -25,29 +25,52 @@
 .endm
 
 # Atomic safe close of program-owned \acct, draining all lamports to \dest:
-#   1. rejects self-close (\acct.key == \dest.key) with \err
+#   1. rejects self-close (\acct == \dest) with \err
 #   2. adds \acct's lamports to \dest (checked) and zeroes \acct's lamports
-#   3. zeroes all bytes of \acct's data via sol_memset_ and sets data_len = 0
-#   4. reassigns \acct's owner to the System Program (all-zero pubkey)
+#   3. sets \acct's data_len = 0 and reassigns owner to the System Program
 #
-# Prevents revival attacks from leaving stale data/discriminators behind.
-# \acct and \dest must live outside r0-r5 (e.g. r6-r9). Clobbers r0-r5.
+# Matches Pinocchio's AccountView::close_unchecked / Quasar's close: avoids
+# sol_memset_ because the SVM runtime truncates and wipes closed account data
+# on instruction exit / before the next CPI. Use STD_ACCT_CLOSE_ZERO if a
+# later in-instruction read inspects the old data bytes before exiting.
+# \acct and \dest must live outside r0, r3, r4 (e.g. r6-r9). Clobbers r0, r3, r4.
 .macro STD_ACCT_CLOSE acct, dest, err
   STD_REQUIRE_PTR_NEQ \acct, \dest, \err
   ldxdw r3, [\acct + ACCT_LAMPORTS]
   stdw [\acct + ACCT_LAMPORTS], 0
   ldxdw r4, [\dest + ACCT_LAMPORTS]
-  STD_CHECKED_ADD r4, r3, STD_ERR_ARITHMETIC_OVERFLOW
+  add64 r4, r3
+  jge r4, r3, std_acct_close_ok_\@
+  STD_FAIL STD_ERR_ARITHMETIC_OVERFLOW
+std_acct_close_ok_\@:
+  stxdw [\dest + ACCT_LAMPORTS], r4
+  stdw [\acct + ACCT_DATA_LEN], 0
+  STD_MEMZERO32 \acct, ACCT_OWNER
+.endm
+
+# Variant of STD_ACCT_CLOSE that also wipes \acct's data buffer in-place via
+# sol_memset_ before setting data_len = 0. Use only when subsequent logic in
+# the same instruction expects the raw buffer bytes to be zeroed immediately.
+# \acct and \dest must live outside r0-r5 (e.g. r6-r9). Clobbers r0-r5.
+.macro STD_ACCT_CLOSE_ZERO acct, dest, err
+  STD_REQUIRE_PTR_NEQ \acct, \dest, \err
+  ldxdw r3, [\acct + ACCT_LAMPORTS]
+  stdw [\acct + ACCT_LAMPORTS], 0
+  ldxdw r4, [\dest + ACCT_LAMPORTS]
+  add64 r4, r3
+  jge r4, r3, std_acct_close_z_ok_\@
+  STD_FAIL STD_ERR_ARITHMETIC_OVERFLOW
+std_acct_close_z_ok_\@:
   stxdw [\dest + ACCT_LAMPORTS], r4
 
   ldxdw r3, [\acct + ACCT_DATA_LEN]
-  jeq r3, 0, std_acct_close_owner_\@
+  jeq r3, 0, std_acct_close_z_owner_\@
   mov64 r1, \acct
   add64 r1, ACCT_DATA
   mov64 r2, 0
   call sol_memset_
   stdw [\acct + ACCT_DATA_LEN], 0
-std_acct_close_owner_\@:
+std_acct_close_z_owner_\@:
   STD_MEMZERO32 \acct, ACCT_OWNER
 .endm
 

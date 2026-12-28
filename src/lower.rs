@@ -292,6 +292,19 @@ impl Lowerer<'_> {
         self.macros.symbols.contains(sym) || self.local_symbols.contains(sym)
     }
 
+    fn is_small_positive_const(&self, tok: &str) -> bool {
+        let t = tok.trim();
+        let val = if let Ok(v) = parse_u64_lit(t) {
+            Some(v)
+        } else {
+            self.macros
+                .defines
+                .get(t)
+                .and_then(|&v| u64::try_from(v).ok())
+        };
+        val.is_some_and(|v| (1..=0x7fff_ffff).contains(&v))
+    }
+
     fn process_line(&mut self, line: &str, line_no: usize) -> Result<String, String> {
         let at = format!("<input>:{line_no}");
         let code_raw = strip_comment(line);
@@ -1065,6 +1078,20 @@ impl Lowerer<'_> {
         }
 
         // 3. Reconstruct lowered single line.
+        // Auto-narrow `STD_FAIL <const>` -> `STD_FAIL32 <const>` (16 B mov32 vs
+        // 24 B lddw) whenever the error code is statically known to fit in
+        // 1..=0x7fff_ffff and `STD_FAIL32` is in scope.
+        let lowered_mnemonic = if is_macro
+            && lowered_mnemonic == "STD_FAIL"
+            && lowered_args.len() == 1
+            && self.is_known_symbol("STD_FAIL32")
+            && self.is_small_positive_const(&lowered_args[0])
+        {
+            "STD_FAIL32".to_string()
+        } else {
+            lowered_mnemonic
+        };
+
         // Note: on `sbpf <= 0.3.0`, trailing `# comments` on macro call lines
         // get absorbed into the final macro argument, so omit trailing comments
         // on lowered macro invocations.
@@ -2440,6 +2467,19 @@ fn emit_staged_bytes(out: &mut String, base_off: u64, bytes: &[u8]) {
     let mut off = base_off;
     let mut rest = bytes;
     while !rest.is_empty() {
+        // Two 32-bit immediate stores (2 slots = 16 B, 2 CU) beat lddw + stxdw
+        // (3 slots = 24 B, 2 CU) whenever both halves fit in a signed 32-bit imm.
+        if rest.len() >= 8 {
+            let lo = le_u64(&rest[..4]);
+            let hi = le_u64(&rest[4..8]);
+            if lo <= 0x7fff_ffff && hi <= 0x7fff_ffff {
+                out.push_str(&format!("  stw [\\_stage + {off}], 0x{lo:x}\n"));
+                out.push_str(&format!("  stw [\\_stage + {}], 0x{hi:x}\n", off + 4));
+                off += 8;
+                rest = &rest[8..];
+                continue;
+            }
+        }
         // Store width, largest value a sign-extended store immediate can hold,
         // instruction loading a wider value, and store suffix.
         let (width, max_imm, load, suffix) = match rest.len() {
