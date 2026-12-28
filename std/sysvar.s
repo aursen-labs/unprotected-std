@@ -31,6 +31,9 @@
 .equ RENT_BURN_PERCENT,           16    # u8
 .equ RENT_SIZE,                   24
 .equ RENT_STORAGE_OVERHEAD,       128
+.equ RENT_MAX_SPACE,              10485760          # 10 MiB (Solana max account size)
+.equ RENT_MAX_RATE_1X,            1759197129867     # floor(u64::MAX / (10 MiB + 128))
+.equ RENT_MAX_RATE_2X,            879598564933      # floor(u64::MAX / (2 * (10 MiB + 128)))
 
 # EpochSchedule sysvar (40 bytes, #[repr(C)])
 .equ EPOCH_SLOTS_PER_EPOCH,             0
@@ -244,44 +247,37 @@ std_rent_mb_done_\@:
   mov64 \dst, r0
 .endm
 
-# Compact overflow-checked Rent::minimum_balance(\space) supporting the two
-# standard Solana exemption thresholds: SIMD-0194 (1.0) and legacy (2.0).
-# Exits \err on arithmetic overflow or any other threshold. Uses ~28 slots
-# (~224 B) vs 117 slots (936 B) for full IEEE-754 STD_RENT_MIN_BALANCE, with no
-# extra stack scratch allocation.
+# Compact, division-free, overflow-checked Rent::minimum_balance(\space)
+# supporting both standard Solana exemption thresholds: legacy (2.0, checked
+# first) and SIMD-0194 (1.0). Enforces space <= 10 MiB and bounded
+# lamports_per_byte (Quasar pattern) to avoid runtime div64 and duplicate fail
+# tails (~24 slots / 192 B, 13 CU on both 2.0 and 1.0, zero extra stack).
+# Exits \err on out-of-range inputs or any other threshold.
 #
 # \space may be a register outside r0-r3 or an immediate < 2^31. \rent_slot is
 # the stack slot filled by STD_SYSVAR_RENT. Clobbers r0-r3.
 .macro STD_RENT_MIN_BALANCE_FAST dst, space, rent_slot, err
   mov64 r1, \space
+  jgt r1, RENT_MAX_SPACE, std_rent_mbf_err_\@
   add64 r1, RENT_STORAGE_OVERHEAD
-  jge r1, RENT_STORAGE_OVERHEAD, std_rent_mbf_s1_\@
-  STD_FAIL \err
-std_rent_mbf_s1_\@:
-  ldxdw r2, [r10 - \rent_slot + RENT_LAMPORTS_PER_BYTE]
-  mov64 r3, r1
-  mul64 r1, r2
-  jeq r2, 0, std_rent_mbf_s2_\@
-  mov64 r0, r1
-  div64 r0, r2
-  jeq r0, r3, std_rent_mbf_s2_\@
-  STD_FAIL \err
-std_rent_mbf_s2_\@:
+  ldxdw r0, [r10 - \rent_slot + RENT_LAMPORTS_PER_BYTE]
   ldxdw r2, [r10 - \rent_slot + RENT_EXEMPTION_THRESHOLD]
-  lddw r3, 0x3ff0000000000000
-  jne r2, r3, std_rent_mbf_not1_\@
-  mov64 \dst, r1
-  ja std_rent_mbf_done_\@
-std_rent_mbf_not1_\@:
   lddw r3, 0x4000000000000000
+  jne r2, r3, std_rent_mbf_not2_\@
+  lddw r3, RENT_MAX_RATE_2X
+  jgt r0, r3, std_rent_mbf_err_\@
+  lsh64 r1, 1
+  ja std_rent_mbf_mul_\@
+std_rent_mbf_not2_\@:
+  lddw r3, 0x3ff0000000000000
   jne r2, r3, std_rent_mbf_err_\@
-  jsge r1, 0, std_rent_mbf_2ok_\@
+  lddw r3, RENT_MAX_RATE_1X
+  jle r0, r3, std_rent_mbf_mul_\@
 std_rent_mbf_err_\@:
   STD_FAIL \err
-std_rent_mbf_2ok_\@:
+std_rent_mbf_mul_\@:
+  mul64 r1, r0
   mov64 \dst, r1
-  lsh64 \dst, 1
-std_rent_mbf_done_\@:
 .endm
 
 # Instructions sysvar (Sysvar1nstructions1111111111111111111111111) helpers.

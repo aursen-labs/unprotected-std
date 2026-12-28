@@ -1090,7 +1090,6 @@ mod tests {
         for name in [
             ".macro STD_PDA_CHECK ",
             ".macro STD_PDA_REQUIRE_DERIVED ",
-            ".macro STD_PDA_STAGE8 ",
             ".macro STD_FAIL ",
             ".equ STD_PDA_MARKER,",
             ".equ STD_PDA_ADDR,",
@@ -1100,6 +1099,7 @@ mod tests {
         }
         for name in [
             ".macro STD_PDA_FIND ",
+            ".macro STD_PDA_STAGE8 ",
             ".macro STD_REQUIRE_SIGNER ",
             ".macro STD_REQUIRE_MEM32 ",
             ".macro STD_ACCTS_LOAD ",
@@ -1240,8 +1240,8 @@ mod tests {
         assert!(!out.contains(".macro STD_STACK_RESET"), "{out}");
     }
 
-    /// The CPI builder reaches into std.stack for its regions and reuses
-    /// STD_CPI_INFO and the account cursor for each pushed account.
+    /// The CPI builder reaches into std.stack for its regions and uses the
+    /// fused STD_CPI_META_INFO builder for each pushed account.
     #[test]
     fn cpi_builder_brings_stack_and_info() {
         let out = expand(
@@ -1252,7 +1252,7 @@ mod tests {
         .unwrap();
         for name in [
             ".macro STD_STACK_ALLOC ",
-            ".macro STD_CPI_INFO ",
+            ".macro STD_CPI_META_INFO ",
             ".equ ACCT_DATA_LEN,",
             ".equ CPI_INFO_SIZE,",
         ] {
@@ -2833,7 +2833,12 @@ ix_a:
             exp.prelude
                 .contains(".macro __unprotected_std_pda_seeds_0 _seeds, _stage, _tmp")
         );
-        // 25-byte string -> 3x8-byte lddw/stxdw + 1-byte stb, zero .rodata
+        // 25-byte ASCII string -> 6x4-byte stw immediates + 1-byte stb (no lddw)
+        assert!(
+            exp.prelude.contains("stw [\\_stage + 0],"),
+            "{}",
+            exp.prelude
+        );
         assert!(
             exp.prelude.contains("stdw [\\_seeds + 8], 25"),
             "{}",
@@ -3041,5 +3046,33 @@ entrypoint:
             "{out}"
         );
         assert!(out.contains("STD_FAIL32 42"), "{out}");
+    }
+
+    #[test]
+    fn std_fail_auto_narrows_small_constants_and_acct_close_zero_resolves() {
+        let src = "\
+.use std.assert
+.use std.account
+.use std.error
+.equ ERR_CUSTOM, 7
+.accounts Pair
+  a
+  b
+.end
+.proc ix, Pair
+  acct.load accts, a=r6, b=r7
+  acct.close_zero a, b, ERR_CUSTOM
+  std.fail ERR_CUSTOM
+  std.fail 99
+  std.fail err.invalid_argument
+";
+        let out = expand(src, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
+        assert!(
+            out.contains("STD_ACCT_CLOSE_ZERO r6, r7, ERR_CUSTOM"),
+            "{out}"
+        );
+        assert!(out.contains("STD_FAIL32 ERR_CUSTOM"), "{out}");
+        assert!(out.contains("STD_FAIL32 99"), "{out}");
+        assert!(out.contains("STD_FAIL STD_ERR_INVALID_ARGUMENT"), "{out}");
     }
 }

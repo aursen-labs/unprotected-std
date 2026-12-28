@@ -130,9 +130,12 @@ std_pda_req_ok_\@:
   sub64 r2, STD_PDA_MARKER
   stxdw [r1 + STD_PDA_END + 16], r2
   stdw [r1 + STD_PDA_END + 24], 21
-  STD_PDA_STAGE8 r2, 0, 0x446d6172676f7250, r5
-  STD_PDA_STAGE8 r2, 8, 0x6441646576697265, r5
-  STD_PDA_STAGE8 r2, 16, 0x7373657264, r5
+  stw [r2 + 0], 0x676f7250
+  stw [r2 + 4], 0x446d6172
+  stw [r2 + 8], 0x76697265
+  stw [r2 + 12], 0x64416465
+  stw [r2 + 16], 0x73657264
+  stb [r2 + 20], 0x73
   mov64 r2, \n + 2
   mov64 r3, r10
   sub64 r3, STD_PDA_ADDR

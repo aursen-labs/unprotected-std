@@ -66,6 +66,27 @@
   stdw [\dst + \off + 48], 0
 .endm
 
+# Fused AccountMeta (packed immediate flags) + AccountInfo builder: computes
+# \acct + ACCT_KEY once and writes both records before walking the remaining
+# AccountInfo field pointers. Saves 2 insns (-2 CU, -16 B) per CPI account vs
+# separate STD_CPI_META_FLAGS + STD_CPI_INFO. Clobbers \t0.
+.macro STD_CPI_META_INFO meta_base, meta_off, info_base, info_off, acct, flags, t0
+  mov64 \t0, \acct
+  add64 \t0, ACCT_KEY
+  stxdw [\meta_base + \meta_off + 0], \t0
+  sth [\meta_base + \meta_off + 8], \flags
+  stxdw [\info_base + \info_off + 0], \t0
+  add64 \t0, ACCT_OWNER - ACCT_KEY
+  stxdw [\info_base + \info_off + 32], \t0
+  add64 \t0, ACCT_LAMPORTS - ACCT_OWNER
+  stxdw [\info_base + \info_off + 8], \t0
+  add64 \t0, ACCT_DATA - ACCT_LAMPORTS
+  stxdw [\info_base + \info_off + 24], \t0
+  ldxdw \t0, [\acct + ACCT_DATA_LEN]
+  stxdw [\info_base + \info_off + 16], \t0
+  stdw [\info_base + \info_off + 48], 0
+.endm
+
 # One Instruction at [\dst + \off]. \prog is the *account pointer* of the
 # program being invoked. Clobbers \t0.
 .macro STD_CPI_IX dst, off, prog, metas, nmetas, data, dlen, t0
@@ -102,25 +123,22 @@
 
 .macro STD_SYS_TRANSFER from, to, sysprog, lamports
   # metas at r10-32, ix data at r10-48, Instruction at r10-88, infos at r10-200
-  mov64 r4, r10
-  sub64 r4, 32
-  STD_CPI_META_FLAGS r4, 0,  \from, 0x0101, r3
-  STD_CPI_META_FLAGS r4, 16, \to,   0x0001, r3
-
-  mov64 r5, r4
-  sub64 r5, 16
+  mov64 r5, r10
+  sub64 r5, 48
   stw [r5 + 0], STD_SYS_TRANSFER
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
 
+  mov64 r4, r5
+  add64 r4, 16
+  mov64 r2, r5
+  sub64 r2, 152
+  STD_CPI_META_INFO r4, 0,  r2, 0,  \from, 0x0101, r3
+  STD_CPI_META_INFO r4, 16, r2, 56, \to,   0x0001, r3
+
   mov64 r1, r5
   sub64 r1, 40
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 12, r3
-
-  mov64 r2, r1
-  sub64 r2, 112
-  STD_CPI_INFO r2, 0,  \from, r3
-  STD_CPI_INFO r2, 56, \to,   r3
 
   mov64 r3, 2
   mov64 r4, 0
@@ -145,20 +163,16 @@
 .equ STD_SCA_INFOS,  256
 
 .macro STD_SYS_CREATE_ACCOUNT payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
-  # signer entry {seed array, count} first, while \seeds is still live;
-  # move via r3 so immediate 0 works for unsigned calls.
-  mov64 r3, \seeds
-  stxdw [r10 - STD_SCA_SIGNER + 0], r3
-  stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
-
-  mov64 r4, r10
-  sub64 r4, STD_SCA_METAS
-  STD_CPI_META_FLAGS r4, 0,  \payer, 0x0101, r3
-  STD_CPI_META_FLAGS r4, 16, \new,   0x0101, r3
+  # signer entry {seed array, count} first, while \seeds is still live.
+  .if \nseeds != 0
+    stxdw [r10 - STD_SCA_SIGNER + 0], \seeds
+    stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
+  .endif
 
   # bincode CreateAccount: u32 0, u64 lamports, u64 space, pubkey owner
-  mov64 r5, r4
-  sub64 r5, STD_SCA_DATA - STD_SCA_METAS
+  # Build ix data first so caller may pass \lamports / \space in r0 or r2.
+  mov64 r5, r10
+  sub64 r5, STD_SCA_DATA
   stw [r5 + 0], STD_SYS_CREATE_ACCOUNT
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
@@ -173,22 +187,25 @@
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 44], r3
 
+  mov64 r4, r5
+  add64 r4, STD_SCA_DATA - STD_SCA_METAS
+  mov64 r2, r5
+  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
+  STD_CPI_META_INFO r4, 0,  r2, 0,  \payer, 0x0101, r3
+  STD_CPI_META_INFO r4, 16, r2, 56, \new,   0x0101, r3
+
   mov64 r1, r4
   sub64 r1, STD_SCA_IX - STD_SCA_METAS
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 52, r3
 
-  mov64 r2, r5
-  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
-  STD_CPI_INFO r2, 0,  \payer, r3
-  STD_CPI_INFO r2, 56, \new,   r3
-
-  mov64 r4, 0
-  mov64 r5, \nseeds
-  jeq r5, 0, std_sys_create_account_call_\@
-  mov64 r4, r10
-  sub64 r4, STD_SCA_SIGNER
-  mov64 r5, 1
-std_sys_create_account_call_\@:
+  .if \nseeds != 0
+    mov64 r4, r5
+    sub64 r4, STD_SCA_SIGNER - STD_SCA_DATA
+    mov64 r5, 1
+  .else
+    mov64 r4, 0
+    mov64 r5, 0
+  .endif
   mov64 r3, 2
   call sol_invoke_signed_c
 .endm
@@ -238,11 +255,7 @@ std_sys_create_account_call_\@:
   .equ STD_CPI_CHK, 1 / STD_CPI_CHK
   .equ STD_CPI_FLAGS, \signer * 256
   .equ STD_CPI_FLAGS, STD_CPI_FLAGS + \writable
-  mov64 \t0, \acct
-  add64 \t0, ACCT_KEY
-  stxdw [r10 + STD_CPI_META_AT + 0], \t0
-  sth [r10 + STD_CPI_META_AT + 8], STD_CPI_FLAGS
-  STD_CPI_INFO r10, STD_CPI_INFO_AT, \acct, \t0
+  STD_CPI_META_INFO r10, STD_CPI_META_AT, r10, STD_CPI_INFO_AT, \acct, STD_CPI_FLAGS, \t0
   .equ STD_CPI_META_AT, STD_CPI_META_AT + CPI_META_SIZE
   .equ STD_CPI_INFO_AT, STD_CPI_INFO_AT + CPI_INFO_SIZE
 .endm
@@ -291,37 +304,36 @@ std_sys_create_account_call_\@:
 .equ STD_STS_INFOS,  216
 
 .macro STD_SYS_TRANSFER_SIGNED from, to, sysprog, lamports, seeds, nseeds
-  mov64 r3, \seeds
-  stxdw [r10 - STD_STS_SIGNER + 0], r3
-  stdw [r10 - STD_STS_SIGNER + 8], \nseeds
+  .if \nseeds != 0
+    stxdw [r10 - STD_STS_SIGNER + 0], \seeds
+    stdw [r10 - STD_STS_SIGNER + 8], \nseeds
+  .endif
 
-  mov64 r4, r10
-  sub64 r4, STD_STS_METAS
-  STD_CPI_META_FLAGS r4, 0,  \from, 0x0101, r3
-  STD_CPI_META_FLAGS r4, 16, \to,   0x0001, r3
-
-  mov64 r5, r4
-  sub64 r5, STD_STS_DATA - STD_STS_METAS
+  mov64 r5, r10
+  sub64 r5, STD_STS_DATA
   stw [r5 + 0], STD_SYS_TRANSFER
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
+
+  mov64 r4, r5
+  add64 r4, STD_STS_DATA - STD_STS_METAS
+  mov64 r2, r5
+  sub64 r2, STD_STS_INFOS - STD_STS_DATA
+  STD_CPI_META_INFO r4, 0,  r2, 0,  \from, 0x0101, r3
+  STD_CPI_META_INFO r4, 16, r2, 56, \to,   0x0001, r3
 
   mov64 r1, r4
   sub64 r1, STD_STS_IX - STD_STS_METAS
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 12, r3
 
-  mov64 r2, r5
-  sub64 r2, STD_STS_INFOS - STD_STS_DATA
-  STD_CPI_INFO r2, 0,  \from, r3
-  STD_CPI_INFO r2, 56, \to,   r3
-
-  mov64 r4, 0
-  mov64 r5, \nseeds
-  jeq r5, 0, std_sys_transfer_signed_call_\@
-  mov64 r4, r10
-  sub64 r4, STD_STS_SIGNER
-  mov64 r5, 1
-std_sys_transfer_signed_call_\@:
+  .if \nseeds != 0
+    mov64 r4, r5
+    sub64 r4, STD_STS_SIGNER - STD_STS_DATA
+    mov64 r5, 1
+  .else
+    mov64 r4, 0
+    mov64 r5, 0
+  .endif
   mov64 r3, 2
   call sol_invoke_signed_c
 .endm
@@ -339,35 +351,35 @@ std_sys_transfer_signed_call_\@:
 .equ STD_SAL_INFOS,  144
 
 .macro STD_SYS_ALLOCATE acct, sysprog, space, seeds, nseeds
-  mov64 r3, \seeds
-  stxdw [r10 - STD_SAL_SIGNER + 0], r3
-  stdw [r10 - STD_SAL_SIGNER + 8], \nseeds
+  .if \nseeds != 0
+    stxdw [r10 - STD_SAL_SIGNER + 0], \seeds
+    stdw [r10 - STD_SAL_SIGNER + 8], \nseeds
+  .endif
 
-  mov64 r4, r10
-  sub64 r4, STD_SAL_METAS
-  STD_CPI_META_FLAGS r4, 0, \acct, 0x0101, r3
-
-  mov64 r5, r4
-  sub64 r5, STD_SAL_DATA - STD_SAL_METAS
+  mov64 r5, r10
+  sub64 r5, STD_SAL_DATA
   stw [r5 + 0], STD_SYS_ALLOCATE_IX
   mov64 r3, \space
   stxdw [r5 + 4], r3
+
+  mov64 r4, r5
+  add64 r4, STD_SAL_DATA - STD_SAL_METAS
+  mov64 r2, r5
+  sub64 r2, STD_SAL_INFOS - STD_SAL_DATA
+  STD_CPI_META_INFO r4, 0, r2, 0, \acct, 0x0101, r3
 
   mov64 r1, r4
   sub64 r1, STD_SAL_IX - STD_SAL_METAS
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 1, r5, 12, r3
 
-  mov64 r2, r5
-  sub64 r2, STD_SAL_INFOS - STD_SAL_DATA
-  STD_CPI_INFO r2, 0, \acct, r3
-
-  mov64 r4, 0
-  mov64 r5, \nseeds
-  jeq r5, 0, std_sys_allocate_call_\@
-  mov64 r4, r10
-  sub64 r4, STD_SAL_SIGNER
-  mov64 r5, 1
-std_sys_allocate_call_\@:
+  .if \nseeds != 0
+    mov64 r4, r5
+    sub64 r4, STD_SAL_SIGNER - STD_SAL_DATA
+    mov64 r5, 1
+  .else
+    mov64 r4, 0
+    mov64 r5, 0
+  .endif
   mov64 r3, 1
   call sol_invoke_signed_c
 .endm
@@ -383,16 +395,13 @@ std_sys_allocate_call_\@:
 .equ STD_SAS_INFOS,  168
 
 .macro STD_SYS_ASSIGN acct, sysprog, ownerp, seeds, nseeds
-  mov64 r3, \seeds
-  stxdw [r10 - STD_SAS_SIGNER + 0], r3
-  stdw [r10 - STD_SAS_SIGNER + 8], \nseeds
+  .if \nseeds != 0
+    stxdw [r10 - STD_SAS_SIGNER + 0], \seeds
+    stdw [r10 - STD_SAS_SIGNER + 8], \nseeds
+  .endif
 
-  mov64 r4, r10
-  sub64 r4, STD_SAS_METAS
-  STD_CPI_META_FLAGS r4, 0, \acct, 0x0101, r3
-
-  mov64 r5, r4
-  sub64 r5, STD_SAS_DATA - STD_SAS_METAS
+  mov64 r5, r10
+  sub64 r5, STD_SAS_DATA
   stw [r5 + 0], STD_SYS_ASSIGN_IX
   ldxdw r3, [\ownerp + 0]
   stxdw [r5 + 4], r3
@@ -403,21 +412,24 @@ std_sys_allocate_call_\@:
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 28], r3
 
+  mov64 r4, r5
+  add64 r4, STD_SAS_DATA - STD_SAS_METAS
+  mov64 r2, r5
+  sub64 r2, STD_SAS_INFOS - STD_SAS_DATA
+  STD_CPI_META_INFO r4, 0, r2, 0, \acct, 0x0101, r3
+
   mov64 r1, r4
   sub64 r1, STD_SAS_IX - STD_SAS_METAS
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 1, r5, 36, r3
 
-  mov64 r2, r5
-  sub64 r2, STD_SAS_INFOS - STD_SAS_DATA
-  STD_CPI_INFO r2, 0, \acct, r3
-
-  mov64 r4, 0
-  mov64 r5, \nseeds
-  jeq r5, 0, std_sys_assign_call_\@
-  mov64 r4, r10
-  sub64 r4, STD_SAS_SIGNER
-  mov64 r5, 1
-std_sys_assign_call_\@:
+  .if \nseeds != 0
+    mov64 r4, r5
+    sub64 r4, STD_SAS_SIGNER - STD_SAS_DATA
+    mov64 r5, 1
+  .else
+    mov64 r4, 0
+    mov64 r5, 0
+  .endif
   mov64 r3, 1
   call sol_invoke_signed_c
 .endm
@@ -461,18 +473,15 @@ std_sys_assign_call_\@:
 .equ STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND, 13
 
 .macro STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND payer, new, sysprog, lamports, space, ownerp, seeds, nseeds
-  mov64 r3, \seeds
-  stxdw [r10 - STD_SCA_SIGNER + 0], r3
-  stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
-
-  mov64 r4, r10
-  sub64 r4, STD_SCA_METAS
-  STD_CPI_META_FLAGS r4, 0,  \new,   0x0101, r3
-  STD_CPI_META_FLAGS r4, 16, \payer, 0x0101, r3
+  .if \nseeds != 0
+    stxdw [r10 - STD_SCA_SIGNER + 0], \seeds
+    stdw [r10 - STD_SCA_SIGNER + 8], \nseeds
+  .endif
 
   # bincode CreateAccountAllowPrefund: u32 13, u64 lamports, u64 space, pubkey owner
-  mov64 r5, r4
-  sub64 r5, STD_SCA_DATA - STD_SCA_METAS
+  # Build ix data first so caller may pass \lamports / \space in r0 or r2.
+  mov64 r5, r10
+  sub64 r5, STD_SCA_DATA
   stw [r5 + 0], STD_SYS_CREATE_ACCOUNT_ALLOW_PREFUND
   mov64 r3, \lamports
   stxdw [r5 + 4], r3
@@ -487,22 +496,25 @@ std_sys_assign_call_\@:
   ldxdw r3, [\ownerp + 24]
   stxdw [r5 + 44], r3
 
+  mov64 r4, r5
+  add64 r4, STD_SCA_DATA - STD_SCA_METAS
+  mov64 r2, r5
+  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
+  STD_CPI_META_INFO r4, 0,  r2, 0,  \new,   0x0101, r3
+  STD_CPI_META_INFO r4, 16, r2, 56, \payer, 0x0101, r3
+
   mov64 r1, r4
   sub64 r1, STD_SCA_IX - STD_SCA_METAS
   STD_CPI_IX_IMM r1, 0, \sysprog, r4, 2, r5, 52, r3
 
-  mov64 r2, r5
-  sub64 r2, STD_SCA_INFOS - STD_SCA_DATA
-  STD_CPI_INFO r2, 0,  \new,   r3
-  STD_CPI_INFO r2, 56, \payer, r3
-
-  mov64 r4, 0
-  mov64 r5, \nseeds
-  jeq r5, 0, std_sys_cap_call_\@
-  mov64 r4, r10
-  sub64 r4, STD_SCA_SIGNER
-  mov64 r5, 1
-std_sys_cap_call_\@:
+  .if \nseeds != 0
+    mov64 r4, r5
+    sub64 r4, STD_SCA_SIGNER - STD_SCA_DATA
+    mov64 r5, 1
+  .else
+    mov64 r4, 0
+    mov64 r5, 0
+  .endif
   mov64 r3, 2
   call sol_invoke_signed_c
 .endm
