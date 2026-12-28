@@ -9,7 +9,8 @@ Notable changes to `unprotected-std`, newest first. The format follows
 
 - `DISPATCH8_CASE` entered handlers with the discriminator in `r0`, not the
   documented `ix_data_len`, so a handler length check written against `r0`
-  always passed.
+  always passed. It now uses `r9` as scratch instead, at no extra CU: do not
+  keep a value in `r9` across the dispatch.
 - `STD_FAIL` is no longer narrowed to `STD_FAIL32` for a symbol that is
   redefined or defined under `.if`: the narrowing used its last value in the
   file and could emit `mov32 r0, 0`, a successful exit. `STD_FAIL32` itself now
