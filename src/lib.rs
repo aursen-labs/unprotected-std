@@ -51,8 +51,7 @@ pub fn expand(
     let lowered = lower::lower_and_check(src, &macro_table)?;
     safety::check_assembly(
         defines,
-        &imported_prelude,
-        &lowered.generated_prelude,
+        &[&imported_prelude, &lowered.generated_prelude],
         &lowered.source,
         src,
     )?;
@@ -137,7 +136,7 @@ pub fn expand_with_prelude(
     let lowered = lower::lower_and_check(&body, &macro_table)?;
     let mut body = lowered.source;
     expander.out.push_str(&lowered.generated_prelude);
-    safety::check_assembly(defines, &expander.out, "", &body, src)?;
+    safety::check_assembly(defines, &[&expander.out], &body, src)?;
 
     if !has_use {
         let needs_prelude =
@@ -339,15 +338,13 @@ pub fn parse_config(src: &str) -> Result<BTreeMap<String, i64>> {
 pub fn parse_value(text: &str) -> Result<i64> {
     let text = text.trim().trim_matches('"');
     let text = text.strip_prefix('v').unwrap_or(text);
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-            .map(|v| v as i64)
-            .map_err(|_| format!("`{text}` is not an integer"))
-    } else {
-        text.parse::<i64>()
-            .or_else(|_| text.parse::<u64>().map(|v| v as i64))
-            .map_err(|_| format!("`{text}` is not an integer"))
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).map(|v| v as i64),
+        None => text
+            .parse()
+            .or_else(|_| text.parse::<u64>().map(|v| v as i64)),
     }
+    .map_err(|_| format!("`{text}` is not an integer"))
 }
 
 fn is_ident(s: &str) -> bool {
@@ -3232,143 +3229,66 @@ entrypoint:
         );
     }
 
-    #[test]
-    fn post_lowering_checks_via_expand_with_prelude() {
-        let std_defs = || BTreeMap::from([("SBPF_VERSION".to_string(), 3), ("ABI".to_string(), 1)]);
-        let run = |pre: &str, body: &str, extra_defs: &[(&str, i64)]| {
-            let mut defs = std_defs();
-            for &(k, v) in extra_defs {
-                defs.insert(k.to_string(), v);
-            }
-            let src = format!(
-                ".use std.lib\n{pre}.globl entrypoint\nentrypoint:\n.proc ix\n{body}  exit\n"
-            );
-            expand_with_prelude(&src, "_prelude.inc", &crate::modules(vec![]), &defs)
-        };
+    /// Expand `body` in a `.proc` the way the CLI does, `pre` coming before it.
+    fn cli_expand(pre: &str, body: &str, extra_defs: &[(&str, i64)]) -> Result<Expanded> {
+        let defs = [("SBPF_VERSION", 3), ("ABI", 1)]
+            .iter()
+            .chain(extra_defs)
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect();
+        let src =
+            format!(".use std.lib\n{pre}.globl entrypoint\nentrypoint:\n.proc ix\n{body}  exit\n");
+        expand_with_prelude(&src, "_prelude.inc", &crate::modules(vec![]), &defs)
+    }
 
-        // Finding 1 & 13: STD_FAIL32 has no global guard symbol, accepts registers,
-        // and still rejects >32-bit constants.
-        let exp = run(
+    #[track_caller]
+    fn assert_cli_rejects(pre: &str, body: &str, defs: &[(&str, i64)], want: &str) {
+        let err = cli_expand(pre, body, defs).unwrap_err();
+        assert!(err.contains(want), "for `{pre}{body}`: {err}");
+    }
+
+    const WIDE_IMM: &str = "does not fit the 32-bit operand";
+    const WIDE_DISP: &str = "16-bit displacement";
+
+    #[test]
+    fn std_fail32_takes_registers_and_defines_no_symbol() {
+        let exp = cli_expand(
             ".equ STD_FAIL32_CHK, 42\n",
             "  std.fail32 1\n  std.fail32 r6\n  mov64 r0, STD_FAIL32_CHK\n",
             &[],
         )
         .unwrap();
         assert!(!exp.prelude.contains("STD_FAIL32_CHK"), "{}", exp.prelude);
-        let err = run("", "  std.fail32 err.invalid_argument\n", &[]).unwrap_err();
-        assert!(err.contains("std.fail32"), "{err}");
+        assert_cli_rejects("", "  std.fail32 err.invalid_argument\n", &[], "std.fail32");
+    }
 
-        // Finding 2 & 14a: single load at 32760 / 32748 is valid; 32-byte pair
-        // compare at 32760 overflows on its +8 load.
-        for pad in [32672, 32660] {
-            let pre = format!(
+    #[test]
+    fn displacement_is_checked_per_emitted_load() {
+        let layout = |pad: u32| {
+            format!(
                 ".struct St\n  pad: [u8; {pad}]\n  key: pubkey\n.end\n.accounts Accts\n  st St\n.end\n"
-            );
-            run(
-                &pre,
+            )
+        };
+        // A single load at 32760 or 32748 fits.
+        for pad in [32672, 32660] {
+            cli_expand(
+                &layout(pad),
                 "  .let st = r7 : Account<St>\n  ldxdw r1, [st.data.key]\n",
                 &[],
             )
             .unwrap();
         }
-        let pre_near =
-            ".struct St\n  pad: [u8; 32672]\n  key: pubkey\n.end\n.accounts Accts\n  st St\n.end\n";
-        let err = run(
-            pre_near,
+        // A 32-byte compare at 32760 overflows on its +8 load.
+        assert_cli_rejects(
+            &layout(32672),
             "  .let st = r7 : Account<St>\n  require.mem_eq32 st.data.key, st.key, 9, r1\n",
             &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("16-bit displacement"), "{err}");
-
-        // Finding 3: inactive `.if 0` arm is skipped.
-        run(
-            ".equ BIGC, 0x100000000\n",
-            "  .if 0\n  mov64 r0, BIGC\n  .endif\n  mov64 r0, 7\n",
-            &[],
-        )
-        .unwrap();
-
-        // Decision 4: 0xffffffff on mov64 stays rejected and mentions -1.
-        let err = run("", "  mov64 r0, 0xffffffff\n", &[]).unwrap_err();
-        assert!(
-            err.contains("does not fit the 32-bit operand") && err.contains("-1"),
-            "{err}"
+            WIDE_DISP,
         );
+    }
 
-        // Finding 5, 14c & Decision 15: non-allocating insn before `.frame`,
-        // `.if`/`.else` `.frame`s, and slot allocated before `.proc` are allowed.
-        run(
-            "",
-            "  mov64 r6, 42\n  .frame\n    saved: u64\n  .end\n  stxdw [sp.saved], r6\n",
-            &[],
-        )
-        .unwrap();
-        run(
-            "",
-            "  .if ABI == 1\n  .frame\n    a: u64\n  .end\n  .else\n  .frame\n    b: u64\n  .end\n  .endif\n  mov64 r0, 3\n",
-            &[],
-        )
-        .unwrap();
-        let before_proc = "\
-.use std.lib
-.globl entrypoint
-entrypoint:
-  sysvar.clock PRE_CLK
-.proc ix
-  .frame
-    a: u64
-  .end
-  stxdw [sp.a], r6
-  exit
-";
-        expand_with_prelude(
-            before_proc,
-            "_prelude.inc",
-            &crate::modules(vec![]),
-            &std_defs(),
-        )
-        .unwrap();
-
-        // Finding 6: `.equ` aliasing `err.*` and string immediates.
-        let err = run(
-            ".equ MY_ERR, err.invalid_argument\n",
-            "  mov64 r0, MY_ERR\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let err = run(".equ TAG, \"escrow\"\n", "  jeq r2, TAG, d\nd:\n", &[]).unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let exp = run(
-            ".equ MY_ERR, err.invalid_argument\n",
-            "  std.fail MY_ERR\n",
-            &[],
-        )
-        .unwrap();
-        assert!(exp.source.contains("STD_FAIL MY_ERR"), "{}", exp.source);
-
-        // Finding 7: hex literals >= 2^63 reinterpreted as i64.
-        run("", "  and64 r3, 0xfffffffffffffff8\n", &[]).unwrap();
-        let err = run("", "  jeq r4, 0xafaf6d1f0d989bed, d\nd:\n", &[]).unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let err = run("", "  require.eq r4, 0xafaf6d1f0d989bed, 9\n", &[]).unwrap_err();
-        assert!(err.contains("require.eq"), "{err}");
-        let err = run("", "  ldxdw r0, [r7 + 0xffffffffffff0008]\n", &[]).unwrap_err();
-        assert!(err.contains("16-bit displacement"), "{err}");
-
-        // Finding 8: config defines on the CLI `expand_with_prelude` path are not
-        // marked ambiguous — wide defines are rejected and small ones narrow `std.fail`.
-        let err = run("", "  mov64 r0, BIG\n", &[("BIG", 0x2_0000_0000)]).unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let err = run("", "  math.min r6, BIG\n", &[("BIG", 0x2_0000_0000)]).unwrap_err();
-        assert!(err.contains("math.min"), "{err}");
-        let err = run("", "  ldxdw r0, [r7 + OFF]\n", &[("OFF", 40000)]).unwrap_err();
-        assert!(err.contains("16-bit displacement"), "{err}");
-        let exp = run("", "  std.fail MYERR\n", &[("MYERR", 42)]).unwrap();
-        assert!(exp.source.contains("STD_FAIL32 MYERR"), "{}", exp.source);
-
-        // Finding 9: struct offsets in all forms.
+    #[test]
+    fn struct_offsets_are_checked_in_every_form() {
         let big = ".struct Big\n  buf: [u8; 40000]\n  authority: pubkey\n  n: u64\n.end\n";
         for (extra_pre, body) in [
             ("", "  .let s = r7 : Big\n  stxdw [s.n], r1\n"),
@@ -3377,86 +3297,121 @@ entrypoint:
             (".equ OFF, Big.size\n", "  ldxdw r0, [r7 + OFF]\n"),
             ("", "  std.memcpy32 r8, 0, r7, Big.authority, r0\n"),
         ] {
-            let err = run(&format!("{big}{extra_pre}"), body, &[]).unwrap_err();
-            assert!(err.contains("16-bit displacement"), "for `{body}`: {err}");
+            assert_cli_rejects(&format!("{big}{extra_pre}"), body, &[], WIDE_DISP);
         }
-        run(big, "  add64 r7, Big.size\n", &[]).unwrap();
+        cli_expand(big, "  add64 r7, Big.size\n", &[]).unwrap();
 
-        // Finding 10 & 11: `pda.seeds` 32-bit pointer arithmetic checks vs far fields.
-        let err = run(
-            "",
-            "  pda.seeds seeds=r1, stage=r2, r0, [r7 + 3000000000]:8\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("pda.seeds"), "{err}");
-        let err = run(
-            "",
-            "  pda.seeds seeds=r1, stage=r2, r0, [r7 + 2000000000 + 2000000000]:8\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("pda.seeds"), "{err}");
-        let acb = format!("{big}.accounts Accts\n  st Big\n.end\n");
-        run(
-            &acb,
-            "  .let st = r7 : Account<Big>\n  pda.seeds seeds=r1, stage=r2, r0, st.data.authority\n",
-            &[],
-        )
-        .unwrap();
-        run(
-            &acb,
-            "  .let st = r7 : Account<Big>\n  pda.seeds seeds=r1, stage=r2, r0, [st.data.authority]\n",
-            &[],
-        )
-        .unwrap();
+        // `pda.seeds` adds the offset to a pointer, so far fields are reachable.
+        let accounts = format!("{big}.accounts Accts\n  st Big\n.end\n");
+        for seed in ["st.data.authority", "[st.data.authority]"] {
+            let body = format!(
+                "  .let st = r7 : Account<Big>\n  pda.seeds seeds=r1, stage=r2, r0, {seed}\n"
+            );
+            cli_expand(&accounts, &body, &[]).unwrap();
+        }
+    }
 
-        // Finding 12: conditional, redefined, in-macro `.equ`, and unknown `.if`.
-        let err = run(
-            ".if ABI == 1\n.equ BIGC, 0x200000000\n.endif\n",
-            "  mov64 r0, BIGC\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let err = run(
-            ".equ BIGC, 0x200000000\n.equ BIGC, 0x300000000\n",
-            "  mov64 r0, BIGC\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        let err = run(
-            ".macro M v\n.equ TMPV, \\v\nmov64 r0, TMPV\n.endm\n",
-            "  M 0x200000000\n",
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("in macro `M`"), "{err}");
-        run(
-            ".equ LIM, 3000000000\n.macro SETLIM\n.equ LIM, 5\n.endm\n",
-            "  SETLIM\n  mov64 r0, LIM\n",
-            &[],
-        )
-        .unwrap();
-        // Unknown `.if` condition: neither arm errors and assigned symbols become unknown.
-        run(
-            ".equ X, 0x200000000\n.if UNKNOWN_COND\n.equ X, 5\nmov64 r0, 0x200000000\n.endif\n",
-            "  mov64 r0, X\n",
-            &[],
-        )
-        .unwrap();
-
-        // Finding 14b & 14d: `hor64` accepts full 32-bit patterns; `[r10 + -8]:8` works.
-        run("", "  hor64 r1, 0xdeadbeef\n", &[]).unwrap();
-        let err = run("", "  hor64 r1, 0x100000000\n", &[]).unwrap_err();
-        assert!(err.contains("does not fit the 32-bit operand"), "{err}");
-        run(
+    #[test]
+    fn pda_seed_offsets_are_checked_as_32_bit_immediates() {
+        for seed in ["[r7 + 3000000000]:8", "[r7 + 2000000000 + 2000000000]:8"] {
+            let body = format!("  pda.seeds seeds=r1, stage=r2, r0, {seed}\n");
+            assert_cli_rejects("", &body, &[], "pda.seeds");
+        }
+        cli_expand(
             "",
             "  pda.seeds seeds=r1, stage=r2, r0, [r10 + -8]:8\n",
             &[],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn immediate_range_depends_on_the_instruction() {
+        // Sign-extended to -1 on 64-bit ops, so the message suggests that.
+        let err = cli_expand("", "  mov64 r0, 0xffffffff\n", &[]).unwrap_err();
+        assert!(err.contains(WIDE_IMM) && err.contains("-1"), "{err}");
+        cli_expand("", "  hor64 r1, 0xdeadbeef\n", &[]).unwrap();
+        assert_cli_rejects("", "  hor64 r1, 0x100000000\n", &[], WIDE_IMM);
+
+        // Hex literals from 2^63 up are negative `i64`s.
+        cli_expand("", "  and64 r3, 0xfffffffffffffff8\n", &[]).unwrap();
+        for (body, want) in [
+            ("  jeq r4, 0xafaf6d1f0d989bed, d\nd:\n", WIDE_IMM),
+            ("  require.eq r4, 0xafaf6d1f0d989bed, 9\n", "require.eq"),
+            ("  ldxdw r0, [r7 + 0xffffffffffff0008]\n", WIDE_DISP),
+        ] {
+            assert_cli_rejects("", body, &[], want);
+        }
+    }
+
+    #[test]
+    fn frame_may_follow_non_allocating_code() {
+        for body in [
+            "  mov64 r6, 42\n  .frame\n    saved: u64\n  .end\n  stxdw [sp.saved], r6\n",
+            "  .if ABI == 1\n  .frame\n    a: u64\n  .end\n  .else\n  .frame\n    b: u64\n  .end\n  .endif\n  mov64 r0, 3\n",
+            // A slot allocated before the `.proc` is released by its `.frame`.
+            "  .endproc\n  sysvar.clock PRE_CLK\n.proc iy\n  .frame\n    a: u64\n  .end\n  stxdw [sp.a], r6\n",
+        ] {
+            cli_expand("", body, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn equ_aliases_are_resolved() {
+        let my_err = ".equ MY_ERR, err.invalid_argument\n";
+        assert_cli_rejects(my_err, "  mov64 r0, MY_ERR\n", &[], WIDE_IMM);
+        assert_cli_rejects(
+            ".equ TAG, \"escrow\"\n",
+            "  jeq r2, TAG, d\nd:\n",
+            &[],
+            WIDE_IMM,
+        );
+        let exp = cli_expand(my_err, "  std.fail MY_ERR\n", &[]).unwrap();
+        assert!(exp.source.contains("STD_FAIL MY_ERR"), "{}", exp.source);
+    }
+
+    #[test]
+    fn config_defines_are_checked_and_still_narrow_std_fail() {
+        let big = [("BIG", 0x2_0000_0000)];
+        assert_cli_rejects("", "  mov64 r0, BIG\n", &big, WIDE_IMM);
+        assert_cli_rejects("", "  math.min r6, BIG\n", &big, "math.min");
+        assert_cli_rejects("", "  ldxdw r0, [r7 + OFF]\n", &[("OFF", 40000)], WIDE_DISP);
+        let exp = cli_expand("", "  std.fail MYERR\n", &[("MYERR", 42)]).unwrap();
+        assert!(exp.source.contains("STD_FAIL32 MYERR"), "{}", exp.source);
+    }
+
+    #[test]
+    fn constants_take_the_value_live_at_each_instruction() {
+        for pre in [
+            ".if ABI == 1\n.equ BIGC, 0x200000000\n.endif\n",
+            ".equ BIGC, 0x200000000\n.equ BIGC, 0x300000000\n",
+        ] {
+            assert_cli_rejects(pre, "  mov64 r0, BIGC\n", &[], WIDE_IMM);
+        }
+        assert_cli_rejects(
+            ".macro M v\n.equ TMPV, \\v\nmov64 r0, TMPV\n.endm\n",
+            "  M 0x200000000\n",
+            &[],
+            "in macro `M`",
+        );
+        for (pre, body) in [
+            (
+                ".equ LIM, 3000000000\n.macro SETLIM\n.equ LIM, 5\n.endm\n",
+                "  SETLIM\n  mov64 r0, LIM\n",
+            ),
+            // Inactive arms are not assembled.
+            (
+                ".equ BIGC, 0x100000000\n",
+                "  .if 0\n  mov64 r0, BIGC\n  .endif\n  mov64 r0, 7\n",
+            ),
+            // With an unknown condition, neither arm nor what it assigns is judged.
+            (
+                ".equ X, 0x200000000\n.if UNKNOWN_COND\n.equ X, 5\nmov64 r0, 0x200000000\n.endif\n",
+                "  mov64 r0, X\n",
+            ),
+        ] {
+            cli_expand(pre, body, &[]).unwrap();
+        }
     }
 
     #[test]

@@ -10,8 +10,8 @@ use {
         find_builtin_module, is_use,
         safety::{
             InsnEffect, MacroTable, analyze_macro_call, classify_insn, is_cond_branch,
-            is_plain_ident as is_ident, match_directive, parse_reg, split_mnemonic, split_operands,
-            strip_keyword,
+            is_plain_ident as is_ident, match_directive, parse_reg, split_mem_head, split_mnemonic,
+            split_operands, strip_keyword,
         },
         split_list, strip_comment,
     },
@@ -1915,15 +1915,6 @@ fn le_u64(bytes: &[u8]) -> u64 {
         .fold(0, |val, &b| (val << 8) | u64::from(b))
 }
 
-fn split_mem_head(inner: &str) -> (&str, &str) {
-    for (i, c) in inner.char_indices() {
-        if c == '+' || c == '-' || c.is_whitespace() {
-            return (&inner[..i], &inner[i..]);
-        }
-    }
-    (inner, "")
-}
-
 fn split_inline_label(trimmed: &str) -> (Option<&str>, &str) {
     if let Some((lhs, rhs)) = trimmed.split_once(':') {
         let lbl = lhs.trim();
@@ -2535,81 +2526,61 @@ fn emit_seed_from_mem(
     }
 
     let tail = tail.trim();
-    if tail.is_empty() {
-        out.push_str(&format!(
-            "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
-            seed_off + 8
-        ));
-        return Ok(());
-    }
-    if !tail.starts_with(['+', '-']) || tail[1..].trim().is_empty() {
+    if !tail.is_empty() && (!tail.starts_with(['+', '-']) || tail[1..].trim().is_empty()) {
         return Err(format!(
             "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
         ));
     }
 
-    // Fast path for flat `+/-` constant terms: preserves zero elision and exact
-    // `add64`/`sub64` spelling for existing programs. Parenthesized, doubly-signed
-    // (`+ -8`, `- -8`), or mixed-sign expressions are handed to the assembler as
-    // a single `add64 \_tmp, 0 <tail>` so it evaluates them directly at zero extra CU.
-    if !tail.contains(['(', ')', '<', '>', '&', '|', '^'])
-        && let Some(terms) = split_flat_offset_terms(tail)
-    {
-        if terms.is_empty() {
-            out.push_str(&format!(
-                "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
-                seed_off + 8
-            ));
-            return Ok(());
+    let offset = match split_flat_offset_terms(tail) {
+        Some(terms) if terms.is_empty() => None,
+        Some(terms) if terms.iter().all(|(sign, _)| *sign == '+') => {
+            Some(format!("add64 \\_tmp, {}", join_terms(&terms)))
         }
-        if terms.iter().all(|(s, _)| *s == '+') {
-            let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-            out.push_str(&format!(
-                "  mov64 \\_tmp, r{base_reg}\n  add64 \\_tmp, {}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
-                expr.join(" + "),
-                seed_off + 8
-            ));
-            return Ok(());
+        Some(terms) if terms.iter().all(|(sign, _)| *sign == '-') => {
+            Some(format!("sub64 \\_tmp, {}", join_terms(&terms)))
         }
-        if terms.iter().all(|(s, _)| *s == '-') {
-            let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-            out.push_str(&format!(
-                "  mov64 \\_tmp, r{base_reg}\n  sub64 \\_tmp, {}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
-                expr.join(" + "),
-                seed_off + 8
-            ));
-            return Ok(());
-        }
-    }
-
+        // Mixed signs, `- -8` or parentheses: let the assembler evaluate it.
+        _ => Some(format!("add64 \\_tmp, 0 {tail}")),
+    };
+    let ptr = if let Some(offset) = offset {
+        out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n  {offset}\n"));
+        "\\_tmp".to_string()
+    } else {
+        format!("r{base_reg}")
+    };
     out.push_str(&format!(
-        "  mov64 \\_tmp, r{base_reg}\n  add64 \\_tmp, 0 {tail}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
+        "  stxdw [\\_seeds + {seed_off}], {ptr}\n  stdw [\\_seeds + {}], {len}\n",
         seed_off + 8
     ));
     Ok(())
 }
 
-/// Split a flat `+ a - b` offset expression into non-zero `(sign, term)` pairs,
-/// returning `None` if a doubly-signed term (like `+ -8` or `- -8`) is present.
+fn join_terms(terms: &[(char, &str)]) -> String {
+    let terms: Vec<&str> = terms.iter().map(|(_, term)| *term).collect();
+    terms.join(" + ")
+}
+
+/// Split a flat `+ a - b` offset into its non-zero `(sign, term)` pairs, or
+/// `None` if it has parentheses or a doubly-signed term (`+ -8`, `- -8`).
 fn split_flat_offset_terms(tail: &str) -> Option<Vec<(char, &str)>> {
+    if tail.contains('(') {
+        return None;
+    }
     let mut terms = Vec::new();
     let mut rest = tail;
-    while !rest.is_empty() {
-        let (sign, after_sign) = if let Some(r) = rest.strip_prefix('+') {
-            ('+', r.trim_start())
-        } else {
-            let r = rest.strip_prefix('-')?;
-            ('-', r.trim_start())
-        };
+    while let Some(sign) = rest.chars().next() {
+        let after_sign = rest.strip_prefix(['+', '-'])?.trim_start();
         let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
-        let term = after_sign[..next_op].trim();
+        let (term, tail) = after_sign.split_at(next_op);
+        let term = term.trim();
         if term.is_empty() {
             return None;
         }
         if term != "0" {
             terms.push((sign, term));
         }
-        rest = after_sign[next_op..].trim_start();
+        rest = tail;
     }
     Some(terms)
 }

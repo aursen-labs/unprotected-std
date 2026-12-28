@@ -14,7 +14,11 @@
 
 use {
     crate::strip_comment,
-    std::collections::{BTreeMap, BTreeSet, VecDeque},
+    std::{
+        collections::{BTreeMap, BTreeSet, VecDeque},
+        ops::Range,
+        rc::Rc,
+    },
 };
 
 /// Parsed `.macro` definition.
@@ -791,28 +795,9 @@ fn expand_lines(
         }
         // Handle `.if <cond> ... [.else ...] .endif`
         if let Some(cond_raw) = strip_keyword(code, ".if") {
-            let mut end = i + 1;
-            let mut else_pos: Option<usize> = None;
-            let mut nest = 1usize;
-            while end < lines.len() {
-                let inner = strip_comment(&lines[end]).trim();
-                if strip_keyword(inner, ".if").is_some() {
-                    nest += 1;
-                } else if inner == ".else" && nest == 1 {
-                    else_pos = Some(end);
-                } else if inner == ".endif" {
-                    nest -= 1;
-                    if nest == 0 {
-                        break;
-                    }
-                }
-                end += 1;
-            }
-            let then_slice = &lines[i + 1..else_pos.unwrap_or(end).min(lines.len())];
-            let else_slice: &[String] = match else_pos {
-                Some(ep) => &lines[ep + 1..end.min(lines.len())],
-                None => &[],
-            };
+            let (then_arm, else_arm) = if_arms(lines, i);
+            let end = else_arm.end;
+            let (then_slice, else_slice) = (&lines[then_arm], &lines[else_arm]);
             let cond_subst = subst_text(cond_raw.trim(), bindings, suffix);
             match eval_const_i64(&cond_subst, &table.defines) {
                 Some(v) if v != 0 => {
@@ -848,44 +833,11 @@ fn expand_lines(
         }
         // Handle `.irp var, \vararg ... .endr`
         if let Some(rest) = strip_keyword(code, ".irp") {
-            let mut end = i + 1;
-            let mut nest = 1usize;
-            while end < lines.len() {
-                let inner = strip_comment(&lines[end]).trim();
-                if strip_keyword(inner, ".irp").is_some() {
-                    nest += 1;
-                } else if inner == ".endr" {
-                    nest -= 1;
-                    if nest == 0 {
-                        break;
-                    }
-                }
-                end += 1;
-            }
+            let end = irp_end(lines, i);
             if let Some((var, list_expr)) = rest.split_once(',') {
                 let var = var.trim();
-                let list_expr = list_expr.trim();
-                let items: Vec<(String, Option<Origin>)> =
-                    if let Some(pname) = list_expr.strip_prefix('\\') {
-                        match bindings.get(pname.trim()) {
-                            Some(BoundArg::Vararg(v)) => v.clone(),
-                            Some(BoundArg::Single { text, origin }) if !text.is_empty() => {
-                                vec![(text.clone(), origin.clone())]
-                            }
-                            _ => Vec::new(),
-                        }
-                    } else {
-                        list_expr
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| {
-                                let o = hardcoded_origin(&s);
-                                (s, o)
-                            })
-                            .collect()
-                    };
-                let irp_body = &lines[i + 1..end.min(lines.len())];
+                let items = irp_items(list_expr.trim(), bindings);
+                let irp_body = &lines[i + 1..end];
                 for (val_text, val_origin) in items {
                     let mut inner_bindings = bindings.clone();
                     inner_bindings.insert(
@@ -937,16 +889,11 @@ fn expand_one_line(
     }
 
     // Inline label prefix (`foo_@: mov64 r0, 0`)
-    if let Some((lhs, rhs)) = code.split_once(':') {
-        let lbl_raw = lhs.trim();
-        let rest = rhs.trim_start();
-        if !lbl_raw.is_empty() && !lbl_raw.contains(char::is_whitespace) && !rest.is_empty() {
-            let substituted = subst_text(lbl_raw, bindings, suffix);
-            out.push(SeqItem::Label(substituted));
-            code = rest;
-            if code.starts_with('.') {
-                return;
-            }
+    if let Some((label, rest)) = split_label(code) {
+        out.push(SeqItem::Label(subst_text(label, bindings, suffix)));
+        code = rest;
+        if code.starts_with('.') {
+            return;
         }
     }
 
@@ -957,28 +904,7 @@ fn expand_one_line(
 
     // Nested macro invocation?
     if let Some(callee) = table.macros.get(mnemonic) {
-        let raw_args = split_operands(rest);
-        let mut child_bindings = BTreeMap::new();
-        for (p_idx, param) in callee.params.iter().enumerate() {
-            if param.is_vararg {
-                let mut items = Vec::new();
-                for arg in raw_args.get(p_idx..).unwrap_or(&[]) {
-                    let t = arg.trim();
-                    if let Some(pname) = t.strip_prefix('\\')
-                        && let Some(BoundArg::Vararg(v)) = bindings.get(pname)
-                    {
-                        items.extend_from_slice(v);
-                        continue;
-                    }
-                    items.push(eval_arg_provenance(t, bindings, suffix));
-                }
-                child_bindings.insert(param.name.clone(), BoundArg::Vararg(items));
-            } else {
-                let raw = raw_args.get(p_idx).copied().unwrap_or("");
-                let (text, origin) = eval_arg_provenance(raw, bindings, suffix);
-                child_bindings.insert(param.name.clone(), BoundArg::Single { text, origin });
-            }
-        }
+        let child_bindings = bind_args(callee, rest, bindings, suffix);
         expand_macro_body(table, callee, &child_bindings, out, counter, depth + 1);
         return;
     }
@@ -987,6 +913,107 @@ fn expand_one_line(
     if let Some(insn) = parse_template_insn(mnemonic, rest, bindings, suffix) {
         out.push(SeqItem::Insn(insn));
     }
+}
+
+/// Split an inline label prefix: `foo: mov64 r0, 0` -> `("foo", "mov64 r0, 0")`.
+fn split_label(code: &str) -> Option<(&str, &str)> {
+    let (label, rest) = code.split_once(':')?;
+    let (label, rest) = (label.trim(), rest.trim_start());
+    (!label.is_empty() && !label.contains(char::is_whitespace) && !rest.is_empty())
+        .then_some((label, rest))
+}
+
+/// Line ranges of the `.if` at `start`: its first arm and its `.else` arm
+/// (empty without one). The second range ends at the matching `.endif`.
+fn if_arms<S: AsRef<str>>(lines: &[S], start: usize) -> (Range<usize>, Range<usize>) {
+    let mut end = start + 1;
+    let mut else_pos = None;
+    let mut nest = 1usize;
+    while end < lines.len() {
+        let inner = strip_comment(lines[end].as_ref()).trim();
+        if strip_keyword(inner, ".if").is_some() {
+            nest += 1;
+        } else if inner == ".else" && nest == 1 {
+            else_pos = Some(end);
+        } else if inner == ".endif" {
+            nest -= 1;
+            if nest == 0 {
+                break;
+            }
+        }
+        end += 1;
+    }
+    let then_end = else_pos.unwrap_or(end);
+    (start + 1..then_end, else_pos.map_or(end, |e| e + 1)..end)
+}
+
+/// Line of the `.endr` matching the `.irp` at `start`.
+fn irp_end<S: AsRef<str>>(lines: &[S], start: usize) -> usize {
+    let mut end = start + 1;
+    let mut nest = 1usize;
+    while end < lines.len() {
+        let inner = strip_comment(lines[end].as_ref()).trim();
+        if strip_keyword(inner, ".irp").is_some() {
+            nest += 1;
+        } else if inner == ".endr" {
+            nest -= 1;
+            if nest == 0 {
+                break;
+            }
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Values an `.irp` iterates over: a bound `\param`, or a literal list.
+fn irp_items(list: &str, bindings: &BTreeMap<String, BoundArg>) -> Vec<(String, Option<Origin>)> {
+    if let Some(pname) = list.strip_prefix('\\') {
+        return match bindings.get(pname.trim()) {
+            Some(BoundArg::Vararg(v)) => v.clone(),
+            Some(BoundArg::Single { text, origin }) if !text.is_empty() => {
+                vec![(text.clone(), origin.clone())]
+            }
+            _ => Vec::new(),
+        };
+    }
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| (s.to_string(), hardcoded_origin(s)))
+        .collect()
+}
+
+/// Bind the operands `rest` of a nested call to the parameters of `callee`.
+fn bind_args(
+    callee: &MacroDef,
+    rest: &str,
+    bindings: &BTreeMap<String, BoundArg>,
+    suffix: &str,
+) -> BTreeMap<String, BoundArg> {
+    let raw_args = split_operands(rest);
+    let mut child_bindings = BTreeMap::new();
+    for (p_idx, param) in callee.params.iter().enumerate() {
+        if param.is_vararg {
+            let mut items = Vec::new();
+            for arg in raw_args.get(p_idx..).unwrap_or(&[]) {
+                let t = arg.trim();
+                if let Some(pname) = t.strip_prefix('\\')
+                    && let Some(BoundArg::Vararg(v)) = bindings.get(pname)
+                {
+                    items.extend_from_slice(v);
+                    continue;
+                }
+                items.push(eval_arg_provenance(t, bindings, suffix));
+            }
+            child_bindings.insert(param.name.clone(), BoundArg::Vararg(items));
+        } else {
+            let raw = raw_args.get(p_idx).copied().unwrap_or("");
+            let (text, origin) = eval_arg_provenance(raw, bindings, suffix);
+            child_bindings.insert(param.name.clone(), BoundArg::Single { text, origin });
+        }
+    }
+    child_bindings
 }
 
 fn eval_arg_provenance(
@@ -1142,53 +1169,42 @@ fn extract_all_reg_uses(
         .collect()
 }
 
-/// Source-order post-lowering check over the exact stream the assembler will
-/// read: config `defines`, expanded `.use` prelude, synthesized helper macros,
-/// and the 1-to-1 lowered user program.
+/// Check the exact stream the assembler will read, in source order: config
+/// `defines`, the preludes, then the lowered user program (one line per line of
+/// `orig_body`).
 ///
-/// Evaluates `.equ` sequentially, follows only the active arm of `.if`/`.else`
-/// (leaving symbols from unknown-condition arms unknown without guessing),
-/// expands macros and `.irp` with in-macro `.equ`, and verifies:
-/// - every emitted primitive instruction's immediate fits its 32-bit slot
-///   (signed `i32` for 64-bit ops, any 32-bit pattern for `*32`/`stw`/`hor64`,
-///   and unrestricted 64-bit for `lddw`);
-/// - every emitted memory operand's actual displacement fits signed `i16`;
-/// - each `.proc` has at most one active `.frame`, and no active `.frame`
-///   follows an active `STD_STACK_ALLOC` in the same `.proc`.
+/// Evaluates `.equ` sequentially, follows the active arm of each `.if`, expands
+/// macros and `.irp`, and rejects:
+/// - an immediate or memory displacement its instruction cannot encode (see
+///   [`check_insn_imms`]);
+/// - a second active `.frame` in a `.proc`, or one after an active
+///   `STD_STACK_ALLOC`.
 pub fn check_assembly(
     defines: &BTreeMap<String, i64>,
-    prelude: &str,
-    generated_prelude: &str,
+    preludes: &[&str],
     lowered_body: &str,
     orig_body: &str,
 ) -> Result<(), String> {
     let mut checker = AssemblyChecker {
         macros: BTreeMap::new(),
         env: defines.clone(),
-        proc_name: None,
-        has_frame: false,
-        has_stack_alloc: false,
+        proc: None,
         counter: 0,
     };
-
-    let prelude_lines: Vec<&str> = prelude.lines().collect();
-    checker.walk_lines(&prelude_lines, 0, SourceOrigin::Prelude, None, "", 0)?;
-
-    if !generated_prelude.is_empty() {
-        let gen_lines: Vec<&str> = generated_prelude.lines().collect();
-        checker.walk_lines(&gen_lines, 0, SourceOrigin::Prelude, None, "", 0)?;
+    let bindings = BTreeMap::new();
+    let root = |origin| Scope {
+        origin,
+        bindings: &bindings,
+        suffix: "",
+        depth: 0,
+    };
+    for prelude in preludes {
+        let lines: Vec<&str> = prelude.lines().collect();
+        checker.walk_lines(&lines, 0, root(SourceOrigin::Prelude))?;
     }
-
-    let body_lines: Vec<&str> = lowered_body.lines().collect();
-    let orig_lines: Vec<&str> = orig_body.lines().collect();
-    checker.walk_lines(
-        &body_lines,
-        0,
-        SourceOrigin::UserBody { orig: &orig_lines },
-        None,
-        "",
-        0,
-    )
+    let lines: Vec<&str> = lowered_body.lines().collect();
+    let orig: Vec<&str> = orig_body.lines().collect();
+    checker.walk_lines(&lines, 0, root(SourceOrigin::UserBody { orig: &orig }))
 }
 
 #[derive(Clone, Copy)]
@@ -1198,522 +1214,263 @@ enum SourceOrigin<'a> {
     InMacro { at: &'a str, macro_name: &'a str },
 }
 
-struct AssemblyChecker {
-    macros: BTreeMap<String, MacroDef>,
-    env: BTreeMap<String, i64>,
-    proc_name: Option<String>,
+/// Where the lines being walked come from and how to substitute them.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    origin: SourceOrigin<'a>,
+    bindings: &'a BTreeMap<String, BoundArg>,
+    suffix: &'a str,
+    depth: usize,
+}
+
+impl Scope<'_> {
+    fn subst(&self, text: &str) -> String {
+        subst_text(text.trim(), self.bindings, self.suffix)
+    }
+}
+
+/// Stack use of the open `.proc`.
+struct ProcStack {
+    name: String,
     has_frame: bool,
-    has_stack_alloc: bool,
+    has_alloc: bool,
+}
+
+struct AssemblyChecker {
+    macros: BTreeMap<String, Rc<MacroDef>>,
+    env: BTreeMap<String, i64>,
+    proc: Option<ProcStack>,
     counter: usize,
 }
 
 impl AssemblyChecker {
-    fn walk_lines(
+    fn walk_lines<S: AsRef<str>>(
         &mut self,
-        lines: &[&str],
+        lines: &[S],
         base_idx: usize,
-        origin: SourceOrigin<'_>,
-        bindings: Option<&BTreeMap<String, BoundArg>>,
-        suffix: &str,
-        depth: usize,
+        scope: Scope<'_>,
     ) -> Result<(), String> {
-        if depth > 24 {
+        if scope.depth > 24 {
             return Ok(());
         }
         let mut i = 0;
         while i < lines.len() {
-            let code = strip_comment(lines[i]).trim();
+            let code = strip_comment(lines[i].as_ref()).trim();
 
-            // `.macro ... .endm` definition (recorded, not executed until called).
-            if matches!(
-                origin,
-                SourceOrigin::Prelude | SourceOrigin::UserBody { .. }
-            ) && let Some(rest) = strip_keyword(code, ".macro")
+            // Definitions are recorded here and checked when called.
+            if !matches!(scope.origin, SourceOrigin::InMacro { .. })
+                && let Some(rest) = strip_keyword(code, ".macro")
             {
-                let mut def = parse_macro_header(rest);
-                i += 1;
-                while i < lines.len() {
-                    let inner = strip_comment(lines[i]).trim();
-                    if inner == ".endm" {
-                        i += 1;
-                        break;
-                    }
-                    if let Some(d) = def.as_mut() {
-                        d.body.push(lines[i].to_string());
-                    }
-                    i += 1;
-                }
-                if let Some(d) = def {
-                    self.macros.insert(d.name.clone(), d);
+                let body = lines[i + 1..]
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .take_while(|l| strip_comment(l).trim() != ".endm")
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                i += body.len() + 2;
+                if let Some(def) = parse_macro_header(rest) {
+                    self.macros
+                        .insert(def.name.clone(), Rc::new(MacroDef { body, ..def }));
                 }
                 continue;
             }
 
-            // `.if <cond> ... [.else ...] .endif` (and any unknown `.if*` variant).
-            if is_if_directive(code) {
-                let (else_pos, end) = find_if_bounds(lines, i);
-                let then_end = else_pos.unwrap_or(end).min(lines.len());
-                let then_slice = &lines[i + 1..then_end];
-                let else_slice: &[&str] = match else_pos {
-                    Some(ep) => &lines[ep + 1..end.min(lines.len())],
-                    None => &[],
-                };
-                let cond_val = strip_keyword(code, ".if").and_then(|cond_raw| {
-                    let expr = match bindings {
-                        Some(b) => subst_text(cond_raw.trim(), b, suffix),
-                        None => cond_raw.trim().to_string(),
-                    };
-                    eval_const_i64(&expr, &self.env)
-                });
-                match cond_val {
-                    Some(v) if v != 0 => {
-                        self.walk_lines(
-                            then_slice,
-                            base_idx + i + 1,
-                            origin,
-                            bindings,
-                            suffix,
-                            depth,
-                        )?;
+            if let Some(cond) = strip_keyword(code, ".if") {
+                let (then_arm, else_arm) = if_arms(lines, i);
+                i = else_arm.end + 1;
+                match eval_const_i64(&scope.subst(cond), &self.env) {
+                    Some(v) => {
+                        let arm = if v != 0 { then_arm } else { else_arm };
+                        self.walk_lines(&lines[arm.clone()], base_idx + arm.start, scope)?;
                     }
-                    Some(_) => {
-                        if let Some(ep) = else_pos {
-                            self.walk_lines(
-                                else_slice,
-                                base_idx + ep + 1,
-                                origin,
-                                bindings,
-                                suffix,
-                                depth,
-                            )?;
-                        }
-                    }
+                    // Do not guess which arm runs: check neither, and forget
+                    // the symbols either one assigns.
                     None => {
-                        // Unknown condition: do not guess which arm runs, do not
-                        // check instructions inside either arm, and forget any
-                        // symbols assigned in either arm.
-                        self.invalidate_block(then_slice, bindings, suffix, depth);
-                        self.invalidate_block(else_slice, bindings, suffix, depth);
+                        self.forget_assigned(&lines[then_arm], scope);
+                        self.forget_assigned(&lines[else_arm], scope);
                     }
                 }
-                i = end + 1;
                 continue;
             }
 
-            // `.irp var, list ... .endr`
             if let Some(rest) = strip_keyword(code, ".irp") {
-                let end = find_irp_end(lines, i);
-                if let Some((var, list_expr)) = rest.split_once(',') {
-                    let var = var.trim();
-                    let list_expr = list_expr.trim();
-                    let items: Vec<String> = if let Some(pname) = list_expr.strip_prefix('\\')
-                        && let Some(b) = bindings
-                    {
-                        match b.get(pname.trim()) {
-                            Some(BoundArg::Vararg(v)) => v.iter().map(|(s, _)| s.clone()).collect(),
-                            Some(BoundArg::Single { text, .. }) if !text.is_empty() => {
-                                vec![text.clone()]
-                            }
-                            _ => Vec::new(),
-                        }
+                let end = irp_end(lines, i);
+                if let Some((var, list)) = rest.split_once(',') {
+                    let list = list.trim();
+                    let items = if list.starts_with('\\') {
+                        irp_items(list, scope.bindings)
                     } else {
-                        let expanded = match bindings {
-                            Some(b) => subst_text(list_expr, b, suffix),
-                            None => list_expr.to_string(),
-                        };
-                        expanded
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
+                        irp_items(&scope.subst(list), scope.bindings)
                     };
-                    let irp_body = &lines[i + 1..end.min(lines.len())];
-                    for val_text in items {
-                        let mut inner_bindings = bindings.cloned().unwrap_or_default();
-                        inner_bindings.insert(
-                            var.to_string(),
-                            BoundArg::Single {
-                                text: val_text,
-                                origin: None,
-                            },
-                        );
-                        self.walk_lines(
-                            irp_body,
-                            base_idx + i + 1,
-                            origin,
-                            Some(&inner_bindings),
-                            suffix,
-                            depth,
-                        )?;
+                    let mut bindings = scope.bindings.clone();
+                    for (text, origin) in items {
+                        bindings.insert(var.trim().to_string(), BoundArg::Single { text, origin });
+                        let scope = Scope {
+                            bindings: &bindings,
+                            ..scope
+                        };
+                        self.walk_lines(&lines[i + 1..end], base_idx + i + 1, scope)?;
                     }
                 }
                 i = end + 1;
                 continue;
             }
 
-            self.check_one_line(lines[i], base_idx + i, origin, bindings, suffix, depth)?;
+            self.check_line(code, base_idx + i, scope)?;
             i += 1;
         }
         Ok(())
     }
 
-    fn check_one_line(
-        &mut self,
-        line: &str,
-        line_idx: usize,
-        origin: SourceOrigin<'_>,
-        bindings: Option<&BTreeMap<String, BoundArg>>,
-        suffix: &str,
-        depth: usize,
-    ) -> Result<(), String> {
-        // Track `.proc` / `.endproc` / section switches / `.frame` from the
-        // original user source on active lines only.
-        let orig_line = match origin {
-            SourceOrigin::UserBody { orig } => {
-                let raw = orig.get(line_idx).copied().unwrap_or("");
-                let orig_code = strip_comment(raw).trim();
-                let line_no = line_idx + 1;
-                if let Some(rest) = match_directive(orig_code, ".proc") {
-                    let name = rest.split(',').next().unwrap_or("").trim();
-                    self.proc_name = Some(name.to_string());
-                    self.has_frame = false;
-                    self.has_stack_alloc = false;
-                } else if match_directive(orig_code, ".endproc").is_some()
-                    || matches!(orig_code, ".rodata" | ".data" | ".bss")
-                    || orig_code.starts_with(".section")
-                {
-                    self.proc_name = None;
-                    self.has_frame = false;
-                    self.has_stack_alloc = false;
-                } else if match_directive(orig_code, ".frame").is_some()
-                    && let Some(proc_name) = &self.proc_name
-                {
-                    if self.has_frame {
-                        return Err(format!(
-                            "<input>:{line_no}: `.proc {proc_name}` already has a `.frame`"
-                        ));
-                    }
-                    if self.has_stack_alloc {
-                        return Err(format!(
-                            "<input>:{line_no}: `.frame` in `.proc {proc_name}` cannot follow an earlier stack allocation (it resets `std.stack` and would overlap it)"
-                        ));
-                    }
-                    self.has_frame = true;
-                }
-                Some(raw)
-            }
-            _ => None,
-        };
-
-        let mut code = strip_comment(line).trim();
-        if code.is_empty() {
-            return Ok(());
-        }
-
-        // `.equ SYM, EXPR`
-        if let Some(rest) = strip_keyword(code, ".equ") {
-            let rest_subst;
-            let rest = match bindings {
-                Some(b) => {
-                    rest_subst = subst_text(rest, b, suffix);
-                    rest_subst.as_str()
-                }
-                None => rest,
-            };
-            if let Some((sym_raw, val_raw)) = rest.split_once(',') {
-                let sym = sym_raw.trim();
-                if is_plain_ident(sym) {
-                    if let Some(v) = eval_const_i64(val_raw.trim(), &self.env) {
-                        self.env.insert(sym.to_string(), v);
-                    } else {
-                        self.env.remove(sym);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        if code.starts_with('.') || code.ends_with(':') {
-            return Ok(());
-        }
-
-        // Strip optional inline label prefix (`foo: mov64 r0, 0`).
-        if let Some((lhs, rhs)) = code.split_once(':') {
-            let lbl_raw = lhs.trim();
-            let rest = rhs.trim_start();
-            if !lbl_raw.is_empty() && !lbl_raw.contains(char::is_whitespace) && !rest.is_empty() {
-                code = rest;
-                if code.starts_with('.') {
-                    return Ok(());
-                }
-            }
-        }
-
-        let (mnemonic_raw, rest) = split_mnemonic(code);
-        let mnemonic_subst;
-        let mnemonic = match bindings {
-            Some(b) if mnemonic_raw.contains('\\') => {
-                mnemonic_subst = subst_text(mnemonic_raw, b, suffix);
-                mnemonic_subst.as_str()
-            }
-            _ => mnemonic_raw,
-        };
-
-        if mnemonic == "STD_STACK_ALLOC" && self.proc_name.is_some() {
-            self.has_stack_alloc = true;
-        }
-
-        // Macro call?
-        if let Some(callee) = self.macros.get(mnemonic).cloned() {
-            let child_bindings = build_eval_bindings(&callee, rest, bindings, suffix);
-            let id = self.counter;
-            self.counter += 1;
-            let child_suffix = format!("__c{id}");
-            let body_refs: Vec<&str> = callee.body.iter().map(String::as_str).collect();
-            match origin {
-                SourceOrigin::Prelude => {
-                    self.walk_lines(
-                        &body_refs,
-                        0,
-                        SourceOrigin::Prelude,
-                        Some(&child_bindings),
-                        &child_suffix,
-                        depth + 1,
-                    )?;
-                }
-                SourceOrigin::UserBody { .. } => {
-                    let at = format!("<input>:{}", line_idx + 1);
-                    let display_name = orig_line
-                        .and_then(extract_orig_mnemonic)
-                        .unwrap_or(mnemonic);
-                    self.walk_lines(
-                        &body_refs,
-                        0,
-                        SourceOrigin::InMacro {
-                            at: &at,
-                            macro_name: display_name,
-                        },
-                        Some(&child_bindings),
-                        &child_suffix,
-                        depth + 1,
-                    )?;
-                }
-                SourceOrigin::InMacro { at, macro_name } => {
-                    self.walk_lines(
-                        &body_refs,
-                        0,
-                        SourceOrigin::InMacro { at, macro_name },
-                        Some(&child_bindings),
-                        &child_suffix,
-                        depth + 1,
-                    )?;
-                }
-            }
-            return Ok(());
-        }
-
-        // Primitive instruction check.
-        let ops_owned: Vec<String> = split_operands(rest)
-            .iter()
-            .map(|op| match bindings {
-                Some(b) => subst_text(op.trim(), b, suffix),
-                None => op.trim().to_string(),
-            })
-            .collect();
-        let ops: Vec<&str> = ops_owned.iter().map(String::as_str).collect();
-        if let Some(err) = check_insn_imms(mnemonic, &ops, &self.env) {
-            return Err(match origin {
-                SourceOrigin::UserBody { .. } => format!("<input>:{}: {err}", line_idx + 1),
-                SourceOrigin::InMacro { at, macro_name } => {
-                    format!("{at}: in macro `{macro_name}`: {err}")
-                }
-                // Code in a `.use`d module has no line in the user's source.
-                SourceOrigin::Prelude => format!("in an imported module, `{code}`: {err}"),
+    /// Track `.proc` boundaries and `.frame` placement from the original source.
+    fn track_proc(&mut self, orig_code: &str, line_no: usize) -> Result<(), String> {
+        if let Some(rest) = match_directive(orig_code, ".proc") {
+            self.proc = Some(ProcStack {
+                name: rest.split(',').next().unwrap_or("").trim().to_string(),
+                has_frame: false,
+                has_alloc: false,
             });
+        } else if match_directive(orig_code, ".endproc").is_some()
+            || matches!(orig_code, ".rodata" | ".data" | ".bss")
+            || orig_code.starts_with(".section")
+        {
+            self.proc = None;
+        } else if match_directive(orig_code, ".frame").is_some()
+            && let Some(proc) = &mut self.proc
+        {
+            let name = &proc.name;
+            if proc.has_frame {
+                return Err(format!(
+                    "<input>:{line_no}: `.proc {name}` already has a `.frame`"
+                ));
+            }
+            if proc.has_alloc {
+                return Err(format!(
+                    "<input>:{line_no}: `.frame` in `.proc {name}` cannot follow an earlier stack allocation (it resets `std.stack` and would overlap it)"
+                ));
+            }
+            proc.has_frame = true;
         }
         Ok(())
     }
 
-    /// Forget symbols that may be assigned by `.equ` (directly or via macro
-    /// expansion) inside an `.if`/`.else` arm whose condition cannot be
-    /// evaluated at compile time.
-    fn invalidate_block(
-        &mut self,
-        lines: &[&str],
-        bindings: Option<&BTreeMap<String, BoundArg>>,
-        suffix: &str,
-        depth: usize,
-    ) {
-        if depth > 24 {
+    fn check_line(&mut self, code: &str, line_idx: usize, scope: Scope<'_>) -> Result<(), String> {
+        let line_no = line_idx + 1;
+        let orig_code = match scope.origin {
+            SourceOrigin::UserBody { orig } => {
+                strip_comment(orig.get(line_idx).copied().unwrap_or("")).trim()
+            }
+            _ => "",
+        };
+        self.track_proc(orig_code, line_no)?;
+
+        if let Some(rest) = strip_keyword(code, ".equ") {
+            if let Some((sym, val)) = scope.subst(rest).split_once(',')
+                && is_plain_ident(sym.trim())
+            {
+                let sym = sym.trim();
+                match eval_const_i64(val.trim(), &self.env) {
+                    Some(v) => self.env.insert(sym.to_string(), v),
+                    None => self.env.remove(sym),
+                };
+            }
+            return Ok(());
+        }
+        if code.is_empty() || code.starts_with('.') || code.ends_with(':') {
+            return Ok(());
+        }
+        let code = split_label(code).map_or(code, |(_, rest)| rest);
+        if code.starts_with('.') {
+            return Ok(());
+        }
+
+        let (mnemonic, rest) = split_mnemonic(code);
+        let mnemonic = scope.subst(mnemonic);
+        if mnemonic == "STD_STACK_ALLOC"
+            && let Some(proc) = &mut self.proc
+        {
+            proc.has_alloc = true;
+        }
+
+        if let Some(callee) = self.macros.get(&mnemonic).cloned() {
+            let at = format!("<input>:{line_no}");
+            let origin = match scope.origin {
+                // Report the call as the user spelled it.
+                SourceOrigin::UserBody { .. } => SourceOrigin::InMacro {
+                    at: &at,
+                    macro_name: if orig_code.is_empty() || orig_code.starts_with('.') {
+                        &mnemonic
+                    } else {
+                        split_mnemonic(split_label(orig_code).map_or(orig_code, |(_, rest)| rest)).0
+                    },
+                },
+                origin => origin,
+            };
+            let suffix = format!("__c{}", self.counter);
+            self.counter += 1;
+            let child = Scope {
+                origin,
+                bindings: &bind_args(&callee, rest, scope.bindings, scope.suffix),
+                suffix: &suffix,
+                depth: scope.depth + 1,
+            };
+            return self.walk_lines(&callee.body, 0, child);
+        }
+
+        let ops: Vec<String> = split_operands(rest)
+            .into_iter()
+            .map(|op| scope.subst(op))
+            .collect();
+        check_insn_imms(&mnemonic, &ops, &self.env).map_err(|err| match scope.origin {
+            SourceOrigin::UserBody { .. } => format!("<input>:{line_no}: {err}"),
+            SourceOrigin::InMacro { at, macro_name } => {
+                format!("{at}: in macro `{macro_name}`: {err}")
+            }
+            // Code in a `.use`d module has no line in the user's source.
+            SourceOrigin::Prelude => format!("in an imported module, `{code}`: {err}"),
+        })
+    }
+
+    /// Forget every symbol `lines` may assign, directly or through a macro.
+    fn forget_assigned<S: AsRef<str>>(&mut self, lines: &[S], scope: Scope<'_>) {
+        if scope.depth > 24 {
             return;
         }
-        let mut i = 0;
-        while i < lines.len() {
-            let mut code = strip_comment(lines[i]).trim();
+        let mut lines = lines.iter().map(|l| strip_comment(l.as_ref()).trim());
+        while let Some(code) = lines.next() {
             if strip_keyword(code, ".macro").is_some() {
-                i += 1;
-                while i < lines.len() && strip_comment(lines[i]).trim() != ".endm" {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(rest) = strip_keyword(code, ".equ") {
-                let sym_raw = rest.split(',').next().unwrap_or("").trim();
-                let sym = match bindings {
-                    Some(b) => subst_text(sym_raw, b, suffix),
-                    None => sym_raw.to_string(),
-                };
-                if is_plain_ident(&sym) {
-                    self.env.remove(&sym);
-                }
-                i += 1;
-                continue;
-            }
-            if code.is_empty() || code.starts_with('.') || code.ends_with(':') {
-                i += 1;
-                continue;
-            }
-            if let Some((lhs, rhs)) = code.split_once(':') {
-                let lbl_raw = lhs.trim();
-                let rest = rhs.trim_start();
-                if !lbl_raw.is_empty() && !lbl_raw.contains(char::is_whitespace) && !rest.is_empty()
-                {
-                    code = rest;
+                lines.find(|l| *l == ".endm");
+            } else if let Some(rest) = strip_keyword(code, ".equ") {
+                let sym = scope.subst(rest.split(',').next().unwrap_or(""));
+                self.env.remove(&sym);
+            } else if !code.starts_with('.') {
+                let code = split_label(code).map_or(code, |(_, rest)| rest);
+                let (mnemonic, rest) = split_mnemonic(code);
+                if let Some(callee) = self.macros.get(mnemonic).cloned() {
+                    let child = Scope {
+                        bindings: &bind_args(&callee, rest, scope.bindings, scope.suffix),
+                        depth: scope.depth + 1,
+                        ..scope
+                    };
+                    self.forget_assigned(&callee.body, child);
                 }
             }
-            let (mnemonic, rest) = split_mnemonic(code);
-            if let Some(callee) = self.macros.get(mnemonic).cloned() {
-                let child_bindings = build_eval_bindings(&callee, rest, bindings, suffix);
-                let body_refs: Vec<&str> = callee.body.iter().map(String::as_str).collect();
-                self.invalidate_block(&body_refs, Some(&child_bindings), suffix, depth + 1);
-            }
-            i += 1;
         }
     }
 }
 
-fn build_eval_bindings(
-    callee: &MacroDef,
-    rest: &str,
-    outer: Option<&BTreeMap<String, BoundArg>>,
-    suffix: &str,
-) -> BTreeMap<String, BoundArg> {
-    let raw_args = split_operands(rest);
-    let subst = |s: &str| match outer {
-        Some(b) => subst_text(s.trim(), b, suffix),
-        None => s.trim().to_string(),
-    };
-    let mut map = BTreeMap::new();
-    for (p_idx, param) in callee.params.iter().enumerate() {
-        if param.is_vararg {
-            let mut items = Vec::new();
-            for arg in raw_args.get(p_idx..).unwrap_or(&[]) {
-                let t = arg.trim();
-                if let Some(pname) = t.strip_prefix('\\')
-                    && let Some(b) = outer
-                    && let Some(BoundArg::Vararg(v)) = b.get(pname)
-                {
-                    items.extend_from_slice(v);
-                    continue;
-                }
-                items.push((subst(t), None));
-            }
-            map.insert(param.name.clone(), BoundArg::Vararg(items));
-        } else {
-            let raw = raw_args.get(p_idx).copied().unwrap_or("");
-            map.insert(
-                param.name.clone(),
-                BoundArg::Single {
-                    text: subst(raw),
-                    origin: None,
-                },
-            );
-        }
-    }
-    map
-}
-
-fn extract_orig_mnemonic(orig_line: &str) -> Option<&str> {
-    let mut code = strip_comment(orig_line).trim();
-    if code.is_empty() || code.starts_with('.') {
-        return None;
-    }
-    if let Some((lhs, rhs)) = code.split_once(':') {
-        let lbl = lhs.trim();
-        let rest = rhs.trim_start();
-        if !lbl.is_empty() && !lbl.contains(char::is_whitespace) && !rest.is_empty() {
-            code = rest;
-        }
-    }
-    let (m, _) = split_mnemonic(code);
-    (!m.is_empty()).then_some(m)
-}
-
-fn is_if_directive(code: &str) -> bool {
-    code.starts_with(".if")
-        && code
-            .as_bytes()
-            .get(3)
-            .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_alphabetic())
-}
-
-fn find_if_bounds(lines: &[&str], start: usize) -> (Option<usize>, usize) {
-    let mut end = start + 1;
-    let mut else_pos = None;
-    let mut nest = 1usize;
-    while end < lines.len() {
-        let inner = strip_comment(lines[end]).trim();
-        if is_if_directive(inner) {
-            nest += 1;
-        } else if inner == ".else" && nest == 1 {
-            else_pos = Some(end);
-        } else if inner == ".endif" {
-            nest -= 1;
-            if nest == 0 {
-                break;
-            }
-        }
-        end += 1;
-    }
-    (else_pos, end)
-}
-
-fn find_irp_end(lines: &[&str], start: usize) -> usize {
-    let mut end = start + 1;
-    let mut nest = 1usize;
-    while end < lines.len() {
-        let inner = strip_comment(lines[end]).trim();
-        if strip_keyword(inner, ".irp").is_some() {
-            nest += 1;
-        } else if inner == ".endr" {
-            nest -= 1;
-            if nest == 0 {
-                break;
-            }
-        }
-        end += 1;
-    }
-    end
-}
-
-fn split_mem_base(inner: &str) -> (&str, &str) {
-    for (i, c) in inner.char_indices() {
-        if c == '+' || c == '-' || c.is_whitespace() {
-            return (&inner[..i], &inner[i..]);
-        }
-    }
-    (inner, "")
-}
-
-/// Error text if an immediate or memory displacement of a primitive instruction
-/// does not fit its encoding. Only `lddw` carries a 64-bit immediate; every
-/// other immediate is 32 bits (sign-extended by 64-bit ops, raw 32-bit pattern
-/// for `*32`/`stw`/`hor64`), and memory displacements are signed 16 bits.
-fn check_insn_imms(mnemonic: &str, ops: &[&str], env: &BTreeMap<String, i64>) -> Option<String> {
+/// Reject an immediate or memory displacement that does not fit its encoding.
+/// Only `lddw` carries a 64-bit immediate; every other immediate is 32 bits
+/// (sign-extended by 64-bit ops, a raw 32-bit pattern for `*32`/`stw`/`hor64`),
+/// and memory displacements are signed 16 bits.
+fn check_insn_imms(
+    mnemonic: &str,
+    ops: &[String],
+    env: &BTreeMap<String, i64>,
+) -> Result<(), String> {
     let m = mnemonic.to_ascii_lowercase();
     if m == "lddw" || classify_insn(&m) == InsnEffect::Unknown {
-        return None;
+        return Ok(());
     }
     let label_idx = if m == "ja" || m == "call" {
         Some(0)
@@ -1722,48 +1479,47 @@ fn check_insn_imms(mnemonic: &str, ops: &[&str], env: &BTreeMap<String, i64>) ->
     } else {
         None
     };
-    // 32-bit operations, `stw`, and `hor64` take any 32-bit pattern.
     let max = if m.ends_with("32") || m == "stw" || m == "hor64" {
         i64::from(u32::MAX)
     } else {
         i64::from(i32::MAX)
     };
-    ops.iter().enumerate().find_map(|(i, op)| {
-        let op = op.trim();
+    for (i, op) in ops.iter().enumerate() {
         if Some(i) == label_idx || parse_reg(op).is_some() {
-            return None;
+            continue;
         }
-        // `[rN + disp]`: displacements are signed 16-bit and wrap silently.
         if let Some(inner) = op.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let (base_tok, disp) = split_mem_base(inner.trim());
-            parse_reg(base_tok)?;
-            let disp = disp.trim();
-            let v = if disp.is_empty() {
-                0
-            } else {
-                eval_const_i64(&format!("0 {disp}"), env)?
-            };
-            return (!(i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v)).then(|| {
-                format!(
+            let (base, disp) = split_mem_head(inner.trim());
+            if parse_reg(base).is_some()
+                && let Some(v) = eval_const_i64(&format!("0 {disp}"), env)
+                && i16::try_from(v).is_err()
+            {
+                return Err(format!(
                     "memory offset in `{op}` ({v}) does not fit the 16-bit displacement of `{mnemonic}` (the assembler would wrap it) — compute the pointer with `add64`"
-                )
-            });
+                ));
+            }
+            continue;
         }
-        let v = eval_const_i64(op, env)?;
+        let Some(v) = eval_const_i64(op, env) else {
+            continue;
+        };
         if (i64::from(i32::MIN)..=max).contains(&v) {
-            return None;
+            continue;
         }
-        if v > i64::from(i32::MAX) && v <= i64::from(u32::MAX) {
+        let (effect, hint) = if u32::try_from(v).is_ok() {
             let signed = v as i32;
-            Some(format!(
-                "immediate `{op}` ({v:#x}) does not fit the 32-bit operand of `{mnemonic}` (the assembler would sign-extend it to {signed}) — load it with `lddw` into a register, or write `{signed}` if you meant that negative number"
-            ))
+            (
+                format!("sign-extend it to {signed}"),
+                format!(", or write `{signed}` if you meant that negative number"),
+            )
         } else {
-            Some(format!(
-                "immediate `{op}` ({v:#x}) does not fit the 32-bit operand of `{mnemonic}` (the assembler would truncate it) — load it with `lddw` into a register"
-            ))
-        }
-    })
+            ("truncate it".to_string(), String::new())
+        };
+        return Err(format!(
+            "immediate `{op}` ({v:#x}) does not fit the 32-bit operand of `{mnemonic}` (the assembler would {effect}) — load it with `lddw` into a register{hint}"
+        ));
+    }
+    Ok(())
 }
 
 /// Classify a primitive sBPF instruction's write behavior on operand 0.
@@ -2154,20 +1910,14 @@ impl ConstExprParser<'_> {
         }
         if tok.starts_with(|c: char| c.is_ascii_digit()) {
             let clean = tok.replace('_', "");
-            let parsed = if let Some(hex) = clean
+            let parsed = match clean
                 .strip_prefix("0x")
                 .or_else(|| clean.strip_prefix("0X"))
             {
-                u64::from_str_radix(hex, 16).ok()
-            } else if let Some(bin) = clean
-                .strip_prefix("0b")
-                .or_else(|| clean.strip_prefix("0B"))
-            {
-                u64::from_str_radix(bin, 2).ok()
-            } else {
-                clean.parse::<u64>().ok()
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => clean.parse(),
             };
-            parsed.map(|v| v as i64)
+            parsed.ok().map(|v| v as i64)
         } else {
             self.defines.get(tok).copied()
         }
@@ -2246,6 +1996,14 @@ pub fn split_operands(rest: &str) -> Vec<&str> {
         out.push(last);
     }
     out
+}
+
+/// Split the inside of a memory operand after its base token.
+pub fn split_mem_head(inner: &str) -> (&str, &str) {
+    let end = inner
+        .find(|c: char| c == '+' || c == '-' || c.is_whitespace())
+        .unwrap_or(inner.len());
+    inner.split_at(end)
 }
 
 pub fn strip_keyword<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
