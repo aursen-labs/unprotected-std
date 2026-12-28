@@ -9,8 +9,8 @@ use {
     crate::{
         find_builtin_module, is_use,
         safety::{
-            InsnEffect, MacroTable, analyze_macro_call, classify_insn, imm_range_error,
-            is_cond_branch, is_plain_ident as is_ident, parse_reg, split_mnemonic, split_operands,
+            InsnEffect, MacroTable, analyze_macro_call, classify_insn, is_cond_branch,
+            is_plain_ident as is_ident, match_directive, parse_reg, split_mnemonic, split_operands,
             strip_keyword,
         },
         split_list, strip_comment,
@@ -38,15 +38,10 @@ impl FieldWidth {
     }
 }
 
-/// `ACCT_DATA` in `std/input.s`: account data offset from the account pointer.
-const ACCT_DATA_OFFSET: u64 = 0x58;
-
 #[derive(Debug, Clone)]
 struct StructField {
     sym: String,
     width: FieldWidth,
-    /// Byte offset inside the struct (`None` for builtin layouts, all tiny).
-    off: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,9 +110,6 @@ struct ProcState {
     in_proc: bool,
     proc_name: String,
     frame: BTreeMap<String, FrameSlot>,
-    has_frame: bool,
-    /// An instruction or macro was already lowered in this `.proc`.
-    has_stmt: bool,
     live_by_name: BTreeMap<String, AliasBinding>,
     /// Inverse of `live_by_name`; `bind` and `kill_reg` keep the two in sync.
     live_by_reg: [Option<String>; 10],
@@ -204,6 +196,7 @@ enum BlockState {
     },
     InFrame {
         start_line: usize,
+        seen_slots: BTreeSet<String>,
     },
 }
 
@@ -271,7 +264,7 @@ pub fn lower_and_check(src: &str, macros: &MacroTable) -> Result<Lowered, String
                 "<input>:{start_line}: unclosed `.accounts {name}` (missing `.end`)"
             ));
         }
-        BlockState::InFrame { start_line } => {
+        BlockState::InFrame { start_line, .. } => {
             return Err(format!(
                 "<input>:{start_line}: unclosed `.frame` (missing `.end`)"
             ));
@@ -396,25 +389,9 @@ impl Lowerer<'_> {
                     "{at}: `.frame` requires `.use std.stack` (or `.use std.lib`)"
                 ));
             }
-            // Each `.frame` lowers to `STD_STACK_RESET`: a second one would
-            // hand out slots overlapping the first.
-            if self.proc_state.has_frame {
-                return Err(format!(
-                    "{at}: `.proc {}` already has a `.frame`",
-                    self.proc_state.proc_name
-                ));
-            }
-            // ... and one placed after a stack-allocating macro (`sysvar.*`,
-            // `cpi.signers_begin`) would overlap that macro's slot.
-            if self.proc_state.has_stmt {
-                return Err(format!(
-                    "{at}: `.frame` must come before any instruction in `.proc {}`",
-                    self.proc_state.proc_name
-                ));
-            }
-            self.proc_state.has_frame = true;
             self.block = BlockState::InFrame {
                 start_line: line_no,
+                seen_slots: BTreeSet::new(),
             };
             return Ok(format!("{indent}STD_STACK_RESET"));
         }
@@ -667,7 +644,6 @@ impl Lowerer<'_> {
                     StructField {
                         sym: sym.clone(),
                         width: fwidth,
-                        off: Some(field_off),
                     },
                 );
                 Ok(format!("{indent}.equ {sym}, {field_off}"))
@@ -708,10 +684,10 @@ impl Lowerer<'_> {
                 });
                 Ok(format!("{indent}.equ {sym}, {off}"))
             }
-            BlockState::InFrame { .. } => {
+            BlockState::InFrame { seen_slots, .. } => {
                 let (slot_name, type_str) = parse_name_and_type(trimmed)
                     .ok_or_else(|| format!("{at}: invalid `.frame` slot `{trimmed}`"))?;
-                if self.proc_state.frame.contains_key(slot_name) {
+                if !seen_slots.insert(slot_name.to_string()) {
                     return Err(format!(
                         "{at}: duplicate `.frame` slot `{slot_name}` in `.proc {}`",
                         self.proc_state.proc_name
@@ -746,7 +722,6 @@ impl Lowerer<'_> {
         comment: &str,
     ) -> Result<String, String> {
         let (display_mnemonic, rest) = split_mnemonic(stmt);
-        self.proc_state.has_stmt = true;
 
         // 0. Synthesized `pda.seeds` helper (1-to-1 call to a prelude macro).
         if display_mnemonic == "pda.seeds" {
@@ -1108,13 +1083,6 @@ impl Lowerer<'_> {
             }
         }
 
-        if !is_macro {
-            let ops: Vec<&str> = lowered_args.iter().map(String::as_str).collect();
-            if let Some(e) = imm_range_error(&lowered_mnemonic, &ops, self.macros) {
-                return Err(format!("{at}: {e}"));
-            }
-        }
-
         // 3. Reconstruct lowered single line.
         // Auto-narrow `STD_FAIL <const>` -> `STD_FAIL32 <const>` (16 B mov32 vs
         // 24 B lddw) whenever the error code is statically known to fit in
@@ -1390,17 +1358,6 @@ impl Lowerer<'_> {
                     parts[2]
                 ));
             };
-            // sBPF memory offsets are i16 and the assembler truncates silently,
-            // so a field past ~32 KiB would address memory *before* the account.
-            // Pair operands read up to 32 bytes from the field start.
-            if let Some(off) = f.off
-                && ACCT_DATA_OFFSET + off + f.width.byte_len().min(32) - 1 > i16::MAX as u64
-            {
-                return Err(format!(
-                    "{at}: `{expr}` is at account offset {}, beyond the 16-bit sBPF memory offset — compute the pointer with `add64` and access `[tmp + 0]`",
-                    ACCT_DATA_OFFSET + off
-                ));
-            }
             Ok((
                 reg,
                 format!("ACCT_DATA + {}", f.sym),
@@ -1761,14 +1718,7 @@ fn builtin_structs() -> BTreeMap<String, StructDef> {
             .iter()
             .map(|&(name, sym, width)| {
                 let sym = sym.to_string();
-                (
-                    name.to_string(),
-                    StructField {
-                        sym,
-                        width,
-                        off: None,
-                    },
-                )
+                (name.to_string(), StructField { sym, width })
             })
             .collect(),
     };
@@ -2006,18 +1956,6 @@ fn parse_bindable_reg(reg_str: &str, at: &str) -> Result<u8, String> {
         _ => Err(format!(
             "{at}: invalid register `{reg_str}` (expected r0..r9)"
         )),
-    }
-}
-
-/// Match a directive keyword whether followed by whitespace+args or standing bare.
-fn match_directive<'a>(code: &'a str, kw: &str) -> Option<&'a str> {
-    let rest = code.strip_prefix(kw)?;
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
     }
 }
 
@@ -2597,65 +2535,83 @@ fn emit_seed_from_mem(
     }
 
     let tail = tail.trim();
-    // Terms are split on `+`/`-` and regrouped below, which would flip signs
-    // inside a parenthesised sub-expression.
-    if tail.contains(['(', ')']) {
-        return Err(format!(
-            "{at}: parenthesized memory offset `{tail}` is not supported in PDA seed `{orig_seed}`"
-        ));
-    }
-    let mut terms: Vec<(char, &str)> = Vec::new();
-    let mut rest = tail;
-    while !rest.is_empty() {
-        let (sign, after_sign) = if let Some(r) = rest.strip_prefix('+') {
-            ('+', r.trim_start())
-        } else if let Some(r) = rest.strip_prefix('-') {
-            ('-', r.trim_start())
-        } else {
-            return Err(format!(
-                "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
-            ));
-        };
-        let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
-        let term = after_sign[..next_op].trim();
-        if term.is_empty() {
-            // `- -8` would silently drop a sign.
-            return Err(format!(
-                "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
-            ));
-        }
-        if term != "0" {
-            terms.push((sign, term));
-        }
-        rest = after_sign[next_op..].trim_start();
-    }
-
-    if terms.is_empty() {
+    if tail.is_empty() {
         out.push_str(&format!(
             "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
             seed_off + 8
         ));
         return Ok(());
     }
+    if !tail.starts_with(['+', '-']) || tail[1..].trim().is_empty() {
+        return Err(format!(
+            "{at}: unsupported memory offset `{tail}` in PDA seed `{orig_seed}`"
+        ));
+    }
 
-    out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n"));
-    if terms.iter().all(|(s, _)| *s == '+') {
-        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-        out.push_str(&format!("  add64 \\_tmp, {}\n", expr.join(" + ")));
-    } else if terms.iter().all(|(s, _)| *s == '-') {
-        let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
-        out.push_str(&format!("  sub64 \\_tmp, {}\n", expr.join(" + ")));
-    } else {
-        for (sign, term) in terms {
-            let op = if sign == '+' { "add64" } else { "sub64" };
-            out.push_str(&format!("  {op} \\_tmp, {term}\n"));
+    // Fast path for flat `+/-` constant terms: preserves zero elision and exact
+    // `add64`/`sub64` spelling for existing programs. Parenthesized, doubly-signed
+    // (`+ -8`, `- -8`), or mixed-sign expressions are handed to the assembler as
+    // a single `add64 \_tmp, 0 <tail>` so it evaluates them directly at zero extra CU.
+    if !tail.contains(['(', ')', '<', '>', '&', '|', '^'])
+        && let Some(terms) = split_flat_offset_terms(tail)
+    {
+        if terms.is_empty() {
+            out.push_str(&format!(
+                "  stxdw [\\_seeds + {seed_off}], r{base_reg}\n  stdw [\\_seeds + {}], {len}\n",
+                seed_off + 8
+            ));
+            return Ok(());
+        }
+        if terms.iter().all(|(s, _)| *s == '+') {
+            let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
+            out.push_str(&format!(
+                "  mov64 \\_tmp, r{base_reg}\n  add64 \\_tmp, {}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
+                expr.join(" + "),
+                seed_off + 8
+            ));
+            return Ok(());
+        }
+        if terms.iter().all(|(s, _)| *s == '-') {
+            let expr: Vec<&str> = terms.iter().map(|(_, t)| *t).collect();
+            out.push_str(&format!(
+                "  mov64 \\_tmp, r{base_reg}\n  sub64 \\_tmp, {}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
+                expr.join(" + "),
+                seed_off + 8
+            ));
+            return Ok(());
         }
     }
+
     out.push_str(&format!(
-        "  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
+        "  mov64 \\_tmp, r{base_reg}\n  add64 \\_tmp, 0 {tail}\n  stxdw [\\_seeds + {seed_off}], \\_tmp\n  stdw [\\_seeds + {}], {len}\n",
         seed_off + 8
     ));
     Ok(())
+}
+
+/// Split a flat `+ a - b` offset expression into non-zero `(sign, term)` pairs,
+/// returning `None` if a doubly-signed term (like `+ -8` or `- -8`) is present.
+fn split_flat_offset_terms(tail: &str) -> Option<Vec<(char, &str)>> {
+    let mut terms = Vec::new();
+    let mut rest = tail;
+    while !rest.is_empty() {
+        let (sign, after_sign) = if let Some(r) = rest.strip_prefix('+') {
+            ('+', r.trim_start())
+        } else {
+            let r = rest.strip_prefix('-')?;
+            ('-', r.trim_start())
+        };
+        let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
+        let term = after_sign[..next_op].trim();
+        if term.is_empty() {
+            return None;
+        }
+        if term != "0" {
+            terms.push((sign, term));
+        }
+        rest = after_sign[next_op..].trim_start();
+    }
+    Some(terms)
 }
 
 fn decode_string_bytes(lit: &str, at: &str, ascii_only: bool) -> Result<Vec<u8>, String> {

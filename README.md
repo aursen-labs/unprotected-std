@@ -57,9 +57,11 @@ and validated by the front end before assembly:
 Short ASCII string literals up to 8 bytes lower to little-endian `u64`
 immediates (e.g. `"escrow"` -> `0x776f72637365`; longer strings are a compile
 error, while `.ascii` and `DEF_STR` stay untouched). Only `lddw` carries a
-64-bit immediate: a constant wider than 32 bits (a string over 4 bytes, an
-`err.*` code, a literal >= 2^31) is a compile error in any other instruction,
-directly or through a macro argument, since the assembler would truncate it.
+64-bit immediate: constants outside an instruction's 32-bit immediate range
+(signed `i32` for 64-bit ops; any 32-bit pattern for `*32`, `stw`, and `hor64`)
+or 16-bit signed memory displacement are compile errors on every active
+instruction, directly or through macro expansion, since the assembler would
+silently truncate or wrap them.
 
 ### Declarative layouts (`.struct`, `.accounts`, `.frame`)
 
@@ -82,7 +84,7 @@ directly or through a macro argument, since the assembler would truncate it.
 
 - `.struct Name ... .end` (`u8`, `u16`, `u32`, `u64`, `pubkey`, `[u8; N]`) emits packed `.equ` offsets and `Name.size`.
 - `.accounts Name ... .end` emits `index * 8` offsets (`Name.acct`) and `Name.len`. It never emits hidden runtime checks.
-- `.frame ... .end` inside a `.proc` emits `STD_STACK_RESET` plus per-proc `STD_STACK_ALLOC` slots, accessed via `[sp.<slot>]`. One per `.proc`, before its first instruction.
+- `.frame ... .end` inside a `.proc` emits `STD_STACK_RESET` plus per-proc `STD_STACK_ALLOC` slots, accessed via `[sp.<slot>]`. At most one active `.frame` per `.proc`, before any `STD_STACK_ALLOC` in that `.proc` (`.frame` resets `std.stack`, so slots allocated before the `.proc` are released).
 
 ### Procedures, register aliases & static clobber checks
 

@@ -12,20 +12,25 @@ Notable changes to `unprotected-std`, newest first. The format follows
   always passed. It now uses `r9` as scratch instead, at no extra CU: do not
   keep a value in `r9` across the dispatch.
 - `STD_FAIL` is no longer narrowed to `STD_FAIL32` for a symbol that is
-  redefined or defined under `.if`: the narrowing used its last value in the
-  file and could emit `mov32 r0, 0`, a successful exit. `STD_FAIL32` itself now
-  fails the build for a code of `0` or above `0x7fffffff`.
-- Constants wider than 32 bits (large literals, `err.*` codes, string
-  immediates over 4 bytes) are rejected in every instruction but `lddw`,
-  including through macro arguments, where the assembler truncated them.
-- Memory offsets beyond the 16-bit sBPF displacement (`[acct.data.field]` past
-  ~32 KiB, a constant `[r7 + 40000]`) are rejected; they wrapped to an address
-  before the base pointer. A field access with an extra `+ disp` tail is not
-  checked.
-- `pda.seeds` rejects parenthesized and doubly-signed memory offsets, whose
-  signs it flipped or dropped.
-- `.frame` must be the first statement of its `.proc` and appear once; a later
-  one overlapped slots already handed out.
+  redefined, defined under `.if`, or assigned inside a macro: the narrowing used
+  a static value and could emit `mov32 r0, 0`, a successful exit. Single-definition
+  small positive constants (including config defines) still narrow to
+  `STD_FAIL32`.
+- A post-lowering source-order check evaluates `.equ` definitions sequentially
+  (including config defines, lowered `.equ` values, and in-macro `.equ`),
+  follows active `.if`/`.else` arms, expands macros and `.irp`, and rejects
+  out-of-range immediates (outside signed `i32` for 64-bit ops, or outside
+  `i32::MIN..=u32::MAX` for `*32`, `stw`, and `hor64`; `lddw` is unrestricted;
+  64-bit literals `>= 2^63` are reinterpreted as signed `i64`) and out-of-range
+  16-bit signed memory displacements on every emitted instruction, including
+  struct offsets, `STD_FAIL32`, `pda.seeds` pointer arithmetic, and multi-load
+  macros such as `require.mem_eq32` and `std.memcpy32`.
+- `pda.seeds` passes parenthesized, doubly-signed (`+ -8`, `- -8`), and
+  mixed-sign memory offsets directly to the assembler (`add64 tmp, 0 <tail>`)
+  instead of splitting on `+`/`-`, preserving signs at no extra CU.
+- Each `.proc` may contain at most one active `.frame`, and no active `.frame`
+  may follow an earlier active `STD_STACK_ALLOC` in the same `.proc` (ordinary
+  instructions before `.frame` and `.if`/`.else` `.frame` arms are allowed).
 - `//` and `;` comments are recognized like `#`, so a trailing one no longer
   hides a macro argument from the aliasing lint.
 - Escrow example: `Take` rejects `taker_ata_b == maker_ata_b` (an SPL
