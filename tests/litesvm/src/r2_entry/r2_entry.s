@@ -76,7 +76,7 @@ ix_owned_by:
   mov64 r0, 0
   exit
 
-# 3: Accounts = [0] synthetic Instructions sysvar account
+# 3: Accounts = [0] Instructions sysvar account
 # Data = [3, ix_idx:u8]
 # Returns 8 bytes: [count:u16, current:u16, first_u32_at_ix:u32]
 ix_sysvar_ix:

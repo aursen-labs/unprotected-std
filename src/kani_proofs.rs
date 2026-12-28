@@ -13,7 +13,7 @@
 //! instructions — including `STD_CHECKED_MUL`, `STD_CHECKED_DIV`,
 //! `STD_CHECKED_REM`, and the rent base/threshold overflow guards — are
 //! executed and cross-checked against Rust references under real sBPF VMs in
-//! `tests/mollusk.rs` (`cargo test --workspace`).
+//! `tests/litesvm.rs` (`cargo test --workspace`).
 //!
 //! Harnesses:
 //! 1. `proof_checked_add_sub_min_max_64bit` — `STD_CHECKED_ADD`, `STD_CHECKED_SUB`,

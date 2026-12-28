@@ -1,4 +1,4 @@
-# Execution fixture for the std layer, run under Mollusk by tests/mollusk.rs.
+# Execution fixture for the std layer, run under LiteSVM by tests/litesvm.rs.
 #
 # Accounts, both instructions: [0] owner (signer, writable), [1] vault PDA,
 # [2] System program. Seeds: "vault", owner.key, bump.

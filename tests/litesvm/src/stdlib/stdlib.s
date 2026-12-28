@@ -1,4 +1,4 @@
-# Comprehensive execution fixture exercising every std module under Mollusk.
+# Comprehensive execution fixture exercising every std module under LiteSVM.
 
 .use std.lib
 

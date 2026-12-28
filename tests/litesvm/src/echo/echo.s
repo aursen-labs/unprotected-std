@@ -1,4 +1,4 @@
-# Minimal CPI echo receiver for Mollusk tests.
+# Minimal CPI echo receiver for LiteSVM tests.
 # Packs into return data:
 #   [0]        u8 num_accounts
 #   [1..1+2*n] (u8 is_writable, u8 is_signer) per account
