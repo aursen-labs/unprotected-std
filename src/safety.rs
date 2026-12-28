@@ -833,10 +833,10 @@ fn expand_lines(
         }
         // Handle `.irp var, \vararg ... .endr`
         if let Some(rest) = strip_keyword(code, ".irp") {
-            let end = irp_end(lines, i);
+            let end = loop_end(lines, i);
             if let Some((var, list_expr)) = rest.split_once(',') {
                 let var = var.trim();
-                let items = irp_items(list_expr.trim(), bindings);
+                let items = irp_items(list_expr, bindings, suffix);
                 let irp_body = &lines[i + 1..end];
                 for (val_text, val_origin) in items {
                     let mut inner_bindings = bindings.clone();
@@ -947,13 +947,13 @@ fn if_arms<S: AsRef<str>>(lines: &[S], start: usize) -> (Range<usize>, Range<usi
     (start + 1..then_end, else_pos.map_or(end, |e| e + 1)..end)
 }
 
-/// Line of the `.endr` matching the `.irp` at `start`.
-fn irp_end<S: AsRef<str>>(lines: &[S], start: usize) -> usize {
+/// Line of the `.endr` matching the `.irp` or `.rept` at `start`.
+fn loop_end<S: AsRef<str>>(lines: &[S], start: usize) -> usize {
     let mut end = start + 1;
     let mut nest = 1usize;
     while end < lines.len() {
         let inner = strip_comment(lines[end].as_ref()).trim();
-        if strip_keyword(inner, ".irp").is_some() {
+        if strip_keyword(inner, ".irp").is_some() || strip_keyword(inner, ".rept").is_some() {
             nest += 1;
         } else if inner == ".endr" {
             nest -= 1;
@@ -966,22 +966,35 @@ fn irp_end<S: AsRef<str>>(lines: &[S], start: usize) -> usize {
     end
 }
 
-/// Values an `.irp` iterates over: a bound `\param`, or a literal list.
-fn irp_items(list: &str, bindings: &BTreeMap<String, BoundArg>) -> Vec<(String, Option<Origin>)> {
-    if let Some(pname) = list.strip_prefix('\\') {
-        return match bindings.get(pname.trim()) {
-            Some(BoundArg::Vararg(v)) => v.clone(),
-            Some(BoundArg::Single { text, origin }) if !text.is_empty() => {
-                vec![(text.clone(), origin.clone())]
-            }
-            _ => Vec::new(),
-        };
+/// Evaluate a list of macro operands, splicing in `:vararg` parameters.
+fn eval_args(
+    args: &[&str],
+    bindings: &BTreeMap<String, BoundArg>,
+    suffix: &str,
+) -> Vec<(String, Option<Origin>)> {
+    let mut items = Vec::new();
+    for arg in args {
+        let arg = arg.trim();
+        if let Some(pname) = arg.strip_prefix('\\')
+            && let Some(BoundArg::Vararg(v)) = bindings.get(pname)
+        {
+            items.extend_from_slice(v);
+        } else {
+            items.push(eval_arg_provenance(arg, bindings, suffix));
+        }
     }
-    list.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| (s.to_string(), hardcoded_origin(s)))
-        .collect()
+    items
+}
+
+/// Values an `.irp` iterates over.
+fn irp_items(
+    list: &str,
+    bindings: &BTreeMap<String, BoundArg>,
+    suffix: &str,
+) -> Vec<(String, Option<Origin>)> {
+    let mut items = eval_args(&split_operands(list), bindings, suffix);
+    items.retain(|(text, _)| !text.is_empty());
+    items
 }
 
 /// Bind the operands `rest` of a nested call to the parameters of `callee`.
@@ -995,17 +1008,7 @@ fn bind_args(
     let mut child_bindings = BTreeMap::new();
     for (p_idx, param) in callee.params.iter().enumerate() {
         if param.is_vararg {
-            let mut items = Vec::new();
-            for arg in raw_args.get(p_idx..).unwrap_or(&[]) {
-                let t = arg.trim();
-                if let Some(pname) = t.strip_prefix('\\')
-                    && let Some(BoundArg::Vararg(v)) = bindings.get(pname)
-                {
-                    items.extend_from_slice(v);
-                    continue;
-                }
-                items.push(eval_arg_provenance(t, bindings, suffix));
-            }
+            let items = eval_args(raw_args.get(p_idx..).unwrap_or(&[]), bindings, suffix);
             child_bindings.insert(param.name.clone(), BoundArg::Vararg(items));
         } else {
             let raw = raw_args.get(p_idx).copied().unwrap_or("");
@@ -1174,7 +1177,7 @@ fn extract_all_reg_uses(
 /// `orig_body`).
 ///
 /// Evaluates `.equ` sequentially, follows the active arm of each `.if`, expands
-/// macros and `.irp`, and rejects:
+/// macros, `.irp` and `.rept`, and rejects:
 /// - an immediate or memory displacement its instruction cannot encode (see
 ///   [`check_insn_imms`]);
 /// - a second active `.frame` in a `.proc`, or one after an active
@@ -1278,32 +1281,28 @@ impl AssemblyChecker {
             if let Some(cond) = strip_keyword(code, ".if") {
                 let (then_arm, else_arm) = if_arms(lines, i);
                 i = else_arm.end + 1;
-                match eval_const_i64(&scope.subst(cond), &self.env) {
-                    Some(v) => {
-                        let arm = if v != 0 { then_arm } else { else_arm };
-                        self.walk_lines(&lines[arm.clone()], base_idx + arm.start, scope)?;
-                    }
-                    // Do not guess which arm runs: check neither, and forget
-                    // the symbols either one assigns.
-                    None => {
-                        self.forget_assigned(&lines[then_arm], scope);
-                        self.forget_assigned(&lines[else_arm], scope);
-                    }
+                // The assembler rejects a condition (or `.rept` count) it cannot evaluate.
+                if let Some(v) = eval_const_i64(&scope.subst(cond), &self.env) {
+                    let arm = if v != 0 { then_arm } else { else_arm };
+                    self.walk_lines(&lines[arm.clone()], base_idx + arm.start, scope)?;
                 }
                 continue;
             }
 
+            if let Some(count) = strip_keyword(code, ".rept") {
+                let end = loop_end(lines, i);
+                for _ in 0..eval_const_i64(&scope.subst(count), &self.env).unwrap_or(0) {
+                    self.walk_lines(&lines[i + 1..end], base_idx + i + 1, scope)?;
+                }
+                i = end + 1;
+                continue;
+            }
+
             if let Some(rest) = strip_keyword(code, ".irp") {
-                let end = irp_end(lines, i);
+                let end = loop_end(lines, i);
                 if let Some((var, list)) = rest.split_once(',') {
-                    let list = list.trim();
-                    let items = if list.starts_with('\\') {
-                        irp_items(list, scope.bindings)
-                    } else {
-                        irp_items(&scope.subst(list), scope.bindings)
-                    };
                     let mut bindings = scope.bindings.clone();
-                    for (text, origin) in items {
+                    for (text, origin) in irp_items(list, scope.bindings, scope.suffix) {
                         bindings.insert(var.trim().to_string(), BoundArg::Single { text, origin });
                         let scope = Scope {
                             bindings: &bindings,
@@ -1429,33 +1428,6 @@ impl AssemblyChecker {
             // Code in a `.use`d module has no line in the user's source.
             SourceOrigin::Prelude => format!("in an imported module, `{code}`: {err}"),
         })
-    }
-
-    /// Forget every symbol `lines` may assign, directly or through a macro.
-    fn forget_assigned<S: AsRef<str>>(&mut self, lines: &[S], scope: Scope<'_>) {
-        if scope.depth > 24 {
-            return;
-        }
-        let mut lines = lines.iter().map(|l| strip_comment(l.as_ref()).trim());
-        while let Some(code) = lines.next() {
-            if strip_keyword(code, ".macro").is_some() {
-                lines.find(|l| *l == ".endm");
-            } else if let Some(rest) = strip_keyword(code, ".equ") {
-                let sym = scope.subst(rest.split(',').next().unwrap_or(""));
-                self.env.remove(&sym);
-            } else if !code.starts_with('.') {
-                let code = split_label(code).map_or(code, |(_, rest)| rest);
-                let (mnemonic, rest) = split_mnemonic(code);
-                if let Some(callee) = self.macros.get(mnemonic).cloned() {
-                    let child = Scope {
-                        bindings: &bind_args(&callee, rest, scope.bindings, scope.suffix),
-                        depth: scope.depth + 1,
-                        ..scope
-                    };
-                    self.forget_assigned(&callee.body, child);
-                }
-            }
-        }
     }
 }
 

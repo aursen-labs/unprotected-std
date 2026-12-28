@@ -2532,57 +2532,28 @@ fn emit_seed_from_mem(
         ));
     }
 
-    let offset = match split_flat_offset_terms(tail) {
-        Some(terms) if terms.is_empty() => None,
-        Some(terms) if terms.iter().all(|(sign, _)| *sign == '+') => {
-            Some(format!("add64 \\_tmp, {}", join_terms(&terms)))
-        }
-        Some(terms) if terms.iter().all(|(sign, _)| *sign == '-') => {
-            Some(format!("sub64 \\_tmp, {}", join_terms(&terms)))
-        }
-        // Mixed signs, `- -8` or parentheses: let the assembler evaluate it.
-        _ => Some(format!("add64 \\_tmp, 0 {tail}")),
-    };
-    let ptr = if let Some(offset) = offset {
-        out.push_str(&format!("  mov64 \\_tmp, r{base_reg}\n  {offset}\n"));
-        "\\_tmp".to_string()
-    } else {
+    // The assembler evaluates the offset, so signs and parentheses keep their meaning.
+    let is_zero = tail
+        .split(['+', '-'])
+        .all(|term| matches!(term.trim(), "" | "0"));
+    let ptr = if is_zero {
         format!("r{base_reg}")
+    } else {
+        let (op, offset) = match tail.split_at(1) {
+            ("+", offset) => ("add64", offset.trim().to_string()),
+            ("-", term) if !term.contains(['+', '-']) => ("sub64", term.trim().to_string()),
+            _ => ("add64", format!("0 {tail}")),
+        };
+        out.push_str(&format!(
+            "  mov64 \\_tmp, r{base_reg}\n  {op} \\_tmp, {offset}\n"
+        ));
+        "\\_tmp".to_string()
     };
     out.push_str(&format!(
         "  stxdw [\\_seeds + {seed_off}], {ptr}\n  stdw [\\_seeds + {}], {len}\n",
         seed_off + 8
     ));
     Ok(())
-}
-
-fn join_terms(terms: &[(char, &str)]) -> String {
-    let terms: Vec<&str> = terms.iter().map(|(_, term)| *term).collect();
-    terms.join(" + ")
-}
-
-/// Split a flat `+ a - b` offset into its non-zero `(sign, term)` pairs, or
-/// `None` if it has parentheses or a doubly-signed term (`+ -8`, `- -8`).
-fn split_flat_offset_terms(tail: &str) -> Option<Vec<(char, &str)>> {
-    if tail.contains('(') {
-        return None;
-    }
-    let mut terms = Vec::new();
-    let mut rest = tail;
-    while let Some(sign) = rest.chars().next() {
-        let after_sign = rest.strip_prefix(['+', '-'])?.trim_start();
-        let next_op = after_sign.find(['+', '-']).unwrap_or(after_sign.len());
-        let (term, tail) = after_sign.split_at(next_op);
-        let term = term.trim();
-        if term.is_empty() {
-            return None;
-        }
-        if term != "0" {
-            terms.push((sign, term));
-        }
-        rest = tail;
-    }
-    Some(terms)
 }
 
 fn decode_string_bytes(lit: &str, at: &str, ascii_only: bool) -> Result<Vec<u8>, String> {

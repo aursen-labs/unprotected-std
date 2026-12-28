@@ -60,8 +60,8 @@ error, while `.ascii` and `DEF_STR` stay untouched). Only `lddw` carries a
 64-bit immediate: constants outside an instruction's 32-bit immediate range
 (signed `i32` for 64-bit ops; any 32-bit pattern for `*32`, `stw`, and `hor64`)
 or 16-bit signed memory displacement are compile errors on every active
-instruction, directly or through macro expansion, since the assembler would
-silently truncate or wrap them.
+instruction, directly or through macro expansion (except in plain `.include`d
+files), since the assembler would silently truncate or wrap them.
 
 ### Declarative layouts (`.struct`, `.accounts`, `.frame`)
 

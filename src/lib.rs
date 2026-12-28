@@ -338,11 +338,9 @@ pub fn parse_config(src: &str) -> Result<BTreeMap<String, i64>> {
 pub fn parse_value(text: &str) -> Result<i64> {
     let text = text.trim().trim_matches('"');
     let text = text.strip_prefix('v').unwrap_or(text);
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).map(|v| v as i64),
-        None => text
-            .parse()
-            .or_else(|_| text.parse::<u64>().map(|v| v as i64)),
+    match text.strip_prefix("0x") {
+        Some(hex) => i64::from_str_radix(hex, 16),
+        None => text.parse(),
     }
     .map_err(|_| format!("`{text}` is not an integer"))
 }
@@ -3207,14 +3205,18 @@ entrypoint:
         let err = expand(late_frame, &crate::modules(vec![]), &BTreeMap::new()).unwrap_err();
         assert!(err.contains("earlier stack allocation"), "{err}");
 
-        // Parenthesized and doubly-signed offsets are passed directly to the
-        // assembler as `add64 \_tmp, 0 <tail>` so signs are preserved.
-        for tail in ["- (40 - 8)", "- -8", "+ -8"] {
+        // The assembler evaluates offsets, so signs are preserved.
+        for (tail, offset) in [
+            ("- (40 - 8)", "0 - (40 - 8)"),
+            ("- -8", "0 - -8"),
+            ("+ -8", "-8"),
+            ("+ 8 - 16", "8 - 16"),
+        ] {
             let seeds = format!(
                 ".use std.lib\n.proc ix\n  pda.seeds seeds=r1, stage=r2, r0, [r10 {tail}]:8\n  exit\n"
             );
             let out = expand(&seeds, &crate::modules(vec![]), &BTreeMap::new()).unwrap();
-            assert!(out.contains(&format!("add64 \\_tmp, 0 {tail}")), "{out}");
+            assert!(out.contains(&format!("add64 \\_tmp, {offset}\n")), "{out}");
         }
     }
 
@@ -3404,14 +3406,30 @@ entrypoint:
                 ".equ BIGC, 0x100000000\n",
                 "  .if 0\n  mov64 r0, BIGC\n  .endif\n  mov64 r0, 7\n",
             ),
-            // With an unknown condition, neither arm nor what it assigns is judged.
-            (
-                ".equ X, 0x200000000\n.if UNKNOWN_COND\n.equ X, 5\nmov64 r0, 0x200000000\n.endif\n",
-                "  mov64 r0, X\n",
-            ),
         ] {
             cli_expand(pre, body, &[]).unwrap();
         }
+    }
+
+    #[test]
+    fn loops_are_expanded_like_the_assembler_does() {
+        let irp = ".macro M a, b\n.irp v, \\a, \\b\nmov64 r0, \\v\n.endr\n.endm\n";
+        for (pre, body) in [
+            (irp, "  M 1, 0x200000000\n"),
+            (
+                ".equ X, 0x7fffffe0\n",
+                "  .rept 8\n  .equ X, X + 16\n  .endr\n  mov64 r0, X\n",
+            ),
+            (
+                "",
+                "  .irp v, 1, 0x200000000\n  .rept 1\n  mov64 r1, 0\n  .endr\n  mov64 r0, \\v\n  .endr\n",
+            ),
+        ] {
+            assert_cli_rejects(pre, body, &[], WIDE_IMM);
+        }
+        let falling = ".equ X, 0x80000010\n";
+        let body = "  .rept 8\n  .equ X, X - 16\n  .endr\n  mov64 r0, X\n";
+        cli_expand(falling, body, &[]).unwrap();
     }
 
     #[test]

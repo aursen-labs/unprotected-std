@@ -16,18 +16,14 @@ Notable changes to `unprotected-std`, newest first. The format follows
   a static value and could emit `mov32 r0, 0`, a successful exit. Single-definition
   small positive constants (including config defines) still narrow to
   `STD_FAIL32`.
-- A post-lowering source-order check evaluates `.equ` definitions sequentially
-  (including config defines, lowered `.equ` values, and in-macro `.equ`),
-  follows active `.if`/`.else` arms, expands macros and `.irp`, and rejects
-  out-of-range immediates (outside signed `i32` for 64-bit ops, or outside
-  `i32::MIN..=u32::MAX` for `*32`, `stw`, and `hor64`; `lddw` is unrestricted;
-  64-bit literals `>= 2^63` are reinterpreted as signed `i64`) and out-of-range
-  16-bit signed memory displacements on every emitted instruction, including
-  code in imported `.use` modules, struct offsets, `STD_FAIL32`, `pda.seeds` pointer arithmetic, and multi-load
-  macros such as `require.mem_eq32` and `std.memcpy32`.
-- `pda.seeds` passes parenthesized, doubly-signed (`+ -8`, `- -8`), and
-  mixed-sign memory offsets directly to the assembler (`add64 tmp, 0 <tail>`)
-  instead of splitting on `+`/`-`, preserving signs at no extra CU.
+- Immediates and memory displacements that do not fit their instruction are now
+  build errors instead of being silently truncated by the assembler: outside
+  signed `i32` for 64-bit ops, outside 32 bits for `*32`, `stw` and `hor64`,
+  outside signed `i16` for displacements. The check runs after macros, `.irp`,
+  `.rept` and `.if` are expanded, on the value each constant has at that point,
+  and covers imported `.use` modules but not plain `.include`d files.
+- `pda.seeds` keeps the signs of parenthesized and doubly-signed offsets
+  (`[r10 - (40 - 8)]`, `[r10 - -8]`).
 - Each `.proc` may contain at most one active `.frame`, and no active `.frame`
   may follow an earlier active `STD_STACK_ALLOC` in the same `.proc` (ordinary
   instructions before `.frame` and `.if`/`.else` `.frame` arms are allowed).
